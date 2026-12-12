@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# User local settings & runtime logs
+mosaic_studio_settings.json
+*.log
+*.tmp
+
+# Personal local app launchers
+打开GIMP.bat
+打开Krita.bat
+一键清除图片信息.bat
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
