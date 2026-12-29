@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from mosaic_core import Stroke
+from mosaic_core import MAX_STROKE_RADIUS, MIN_STROKE_RADIUS, Stroke
 import mosaic_accents as hearts
 import mosaic_manga as manga
 import mosaic_ink as ink
@@ -78,13 +78,14 @@ def _decode_stroke(data):
     s.points = [(_number(x), _number(y)) for x, y in s.points]
     if s.shape == "free":
         s.points = tuple(s.points)
-    _number(s.radius, 1, 300)
+    _number(s.radius, MIN_STROKE_RADIUS, MAX_STROKE_RADIUS)
     _number(s.block, 2, 128)
     _number(s.feather, 0, 100)
     _number(s.blur, 0, 100)
     if s.placement is not None:
         x, y, w, h, a = s.placement
-        s.placement = (_number(x), _number(y), _number(w, 1), _number(h, 1), _number(a))
+        minimum = min(1., 2 * s.radius) if s.shape == "free" else 1.
+        s.placement = (_number(x), _number(y), _number(w, minimum), _number(h, minimum), _number(a))
     return s
 
 

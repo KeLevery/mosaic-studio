@@ -16,11 +16,13 @@ from PIL import Image, ImageDraw, ImageFilter
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QRadialGradient
 
+from mosaic_core import MIN_STROKE_RADIUS
 from mosaic_mask import MaskFrame
 
 PREMUL = QImage.Format_ARGB32_Premultiplied
 TILE = 256
 TILE_LIMIT = 16       # 256×256 的预乘 RGBA 图块，每层最多约 4 MiB
+MAX_DAB_RADIUS = 510  # 预渲染的 RGB32 笔尖最多 1023 × 1023，约 4 MiB
 
 
 # --------------------------------------------------------------------------- 效果图
@@ -257,19 +259,8 @@ class MosaicEngine:
             p.end()
         self._mask, self._mask_rect = mask, area
 
-    def _make_dab(self, r: float, hard: float) -> QImage | None:
-        """像 Krita / GIMP 一样预先生成单个羽化笔尖印章，拖动时直接贴图，避免每帧重算径向渐变。"""
-        if hard >= 0.999:
-            return None
-        r = max(1.0, r)
-        half = int(math.ceil(r)) + 1
-        size = half * 2 + 1
-        img = QImage(size, size, QImage.Format_RGB32)
-        img.fill(Qt.black)
-        p = QPainter(img)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(Qt.NoPen)
-        c = QPointF(half + 0.5, half + 0.5)
+    @staticmethod
+    def _dab_brush(c: QPointF, r: float, hard: float) -> QBrush:
         g = QRadialGradient(c, r)
         g.setColorAt(0.0, QColor(255, 255, 255))
         g.setColorAt(hard, QColor(255, 255, 255))
@@ -278,7 +269,21 @@ class MosaicEngine:
             v = int(255 * (1 - (3 * k * k - 2 * k * k * k)))
             g.setColorAt(t, QColor(v, v, v))
         g.setColorAt(1.0, QColor(0, 0, 0))
-        p.setBrush(QBrush(g))
+        return QBrush(g)
+
+    def _make_dab(self, r: float, hard: float) -> QImage | None:
+        """常规羽化笔尖预渲染一次，超大笔尖只绘制与蒙版相交的部分。"""
+        if hard >= 0.999 or not 1 <= r <= MAX_DAB_RADIUS:
+            return None
+        half = int(math.ceil(r)) + 1
+        size = half * 2 + 1
+        img = QImage(size, size, QImage.Format_RGB32)
+        img.fill(Qt.black)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        c = QPointF(half + 0.5, half + 0.5)
+        p.setBrush(self._dab_brush(c, r, hard))
         p.drawEllipse(c, r, r)
         p.end()
         self._dab_half = half
@@ -501,7 +506,7 @@ class MosaicEngine:
 
     def _stamp(self, seg) -> QRect:
         s = self._s
-        r = max(1.0, float(s.radius))
+        r = max(MIN_STROKE_RADIUS, float(s.radius))
         hard = self._hardness()
         xs = [q[0] for q in seg]
         ys = [q[1] for q in seg]
@@ -517,7 +522,10 @@ class MosaicEngine:
         p.translate(-self._mask_rect.left(), -self._mask_rect.top())
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setCompositionMode(QPainter.CompositionMode_Lighten)
-        if hard >= 0.999:
+        if hard >= 0.999 or r < 1:
+            # 不足一个原图像素时保留亚像素位置，避免笔尖贴图取整造成跳动。
+            if r < 1 and hard < 0.999:
+                p.setOpacity((1 + hard) / 2)
             # 硬笔刷：圆头粗线，一次画完一整段
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(Qt.white))
@@ -533,9 +541,23 @@ class MosaicEngine:
             # 重叠处不会越叠越实，羽化宽度始终一致
             step = self._step()
             dab_img = self._dab_img
-            half = self._dab_half
-            def dab(x, y):
-                p.drawImage(int(round(x)) - half, int(round(y)) - half, dab_img)
+            if dab_img is not None:
+                half = self._dab_half
+
+                def dab(x, y):
+                    p.drawImage(round(x) - half, round(y) - half, dab_img)
+            else:
+                # 5% 缩放时，300 px 的笔尖对应 12000 px 直径。直接在局部蒙版上
+                # 画径向渐变，避免为画布外的部分分配数百 MiB 的印章。
+                half = math.ceil(r) + 1
+                size = 2 * half + 1
+
+                def dab(x, y):
+                    cx, cy = round(x), round(y)
+                    area = rect.intersected(QRect(cx - half, cy - half, size, size))
+                    if not area.isEmpty():
+                        p.fillRect(area, self._dab_brush(QPointF(cx + .5, cy + .5), r, hard))
+
             if self._last_dab is None:
                 dab(*seg[0])
                 self._last_dab = seg[0]

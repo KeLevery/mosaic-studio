@@ -1902,7 +1902,7 @@ class Canvas(QGraphicsView):
 
         self.tool = "brush"
         self.effect = "pixel"
-        self.brush = 28
+        self.brush = 28  # 屏幕逻辑像素半径，缩放画布不改变此设置
         self.block = 12
         self.blur_r = 16
         self.feather = 0
@@ -1974,6 +1974,10 @@ class Canvas(QGraphicsView):
         self.rect_preview.setZValue(1002)
         self.rect_preview.setVisible(False)
 
+    def _brush_radius(self) -> float:
+        """屏幕半径换算成原图半径。落笔时固定，回放时与当前视图无关。"""
+        return core.stroke_radius(self.brush / self.zoom_factor())
+
     def _sync_cursor(self, scene_pos: QPointF | None = None):
         if self.cursor_item is None:
             return
@@ -1991,13 +1995,13 @@ class Canvas(QGraphicsView):
             return
         # 和 Krita / GIMP 一样：笔刷/橡皮擦圆圈做成系统光标，由系统绘制，
         # 移动速度与窗口外完全一致，也不会触发画布重绘。
-        d = int(round(2 * self.brush * self.zoom_factor()))
+        d = 2 * self.brush
         eraser = (self.tool == "eraser")
         if d <= 240:
             self.cursor_item.setVisible(False)
             if self.cursor_ring is not None:
                 self.cursor_ring.setVisible(False)
-            key = (self.tool, d)
+            key = (self.tool, d, self.devicePixelRatioF())
             if self._cursor_key != key:
                 self._cursor_key = key
                 self.viewport().setCursor(self._brush_cursor(d, eraser=eraser))
@@ -2013,12 +2017,13 @@ class Canvas(QGraphicsView):
             self.cursor_item.setBrush(QBrush(fill_col))
         if scene_pos is None:
             scene_pos = self.mapToScene(self.viewport().mapFromGlobal(QCursor.pos()))
-        r = float(self.brush)
+        r = self._brush_radius()
         rect = QRectF(scene_pos.x() - r, scene_pos.y() - r, r * 2, r * 2)
         self.cursor_item.setRect(rect)
         self.cursor_item.setVisible(True)
         if self.cursor_ring is not None:
-            self.cursor_ring.setRect(rect.adjusted(-0.6, -0.6, 0.6, 0.6))
+            edge = 0.6 / self.zoom_factor()
+            self.cursor_ring.setRect(rect.adjusted(-edge, -edge, edge, edge))
             self.cursor_ring.setVisible(True)
 
     def _brush_cursor(self, d: int, eraser: bool = False) -> QCursor:
@@ -2459,23 +2464,32 @@ class Canvas(QGraphicsView):
     def wheelEvent(self, e):
         if self.base_img is None:
             return
-        if e.modifiers() & Qt.ControlModifier:
-            step = 3 if e.angleDelta().y() > 0 else -3
-            self.set_brush(self.brush + step)
-            e.accept()
+        e.accept()
+        delta = e.angleDelta().y() or e.pixelDelta().y()
+        # 过滤横向滚动和触控板结束事件。涂抹途中保持本笔的坐标系与半径一致。
+        if not delta or self._active is not None:
             return
-        factor = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+        if e.modifiers() & Qt.ControlModifier:
+            self.set_brush(self.brush + (3 if delta > 0 else -3))
+            return
+        factor = 1.15 if delta > 0 else 1 / 1.15
+        zoom = self.zoom_factor()
+        s = max(0.05, min(20.0, zoom * factor))
+        if s == zoom:
+            return
         self._auto_fit = False
-        s = max(0.05, min(20.0, self.zoom_factor() * factor))
-        anchor = self.transformationAnchor()
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
-        self.setTransform(QTransform().scale(s, s))
-        self.setTransformationAnchor(anchor)
-        self._sync_cursor()
+        # 按滚轮事件位置锚定原图。滚动条只收整数，余下的亚像素交给视图变换，
+        # 避免连续放大后笔尖下的点漂移。
+        spot = self._scene_pt(e)
+        offset = spot * s - e.position()
+        x, y = round(offset.x()), round(offset.y())
+        self.setTransform(QTransform(s, 0, 0, s, x - offset.x(), y - offset.y()))
+        self.horizontalScrollBar().setValue(x)
+        self.verticalScrollBar().setValue(y)
+        self._sync_cursor(spot)
         self._refresh_handles()
         self.zoom_changed.emit(self.zoom_factor())
         self.view_changed.emit()
-        e.accept()
 
     def mousePressEvent(self, e):
         if self.base_img is None:
@@ -2526,7 +2540,7 @@ class Canvas(QGraphicsView):
             if ml._src_dirty:
                 self._refresh_single_mosaic_source(ml)
             fx = "erase" if self.tool == "eraser" else self.effect
-            self._active = core.Stroke(fx, [(sp.x(), sp.y())], self.brush,
+            self._active = core.Stroke(fx, [(sp.x(), sp.y())], self._brush_radius(),
                                        self.block, self.blur_r, float(self.feather))
             ml.engine.begin(self._active)
             self._paint_point((sp.x(), sp.y()))
@@ -3728,7 +3742,8 @@ class MainWindow(QMainWindow):
         self.lbl_file = QLabel("未打开图片")
         self.lbl_info = QLabel("")
         self.lbl_zoom = QLabel("")
-        self.lbl_brush = QLabel("")
+        self.lbl_brush = QLabel(f"笔刷 {self.canvas.brush}px")
+        self.lbl_brush.setToolTip(self.sl_brush.toolTip())
         self.lbl_progress = QLabel("")
         self.lbl_progress.setObjectName("progress")
         for w in (self.lbl_file, self.lbl_info):
@@ -3907,7 +3922,9 @@ class MainWindow(QMainWindow):
         row_fx.addWidget(self.b_black, 1)
         ml.addLayout(row_fx)
 
-        self.sl_brush, self.sp_brush = self._slider_row(ml, "笔刷大小", 4, 300, 28, " px")
+        self.sl_brush, self.sp_brush = self._slider_row(ml, "笔刷半径", 4, 300, 28, " px")
+        for control in (self.sl_brush, self.sp_brush):
+            control.setToolTip("笔刷和橡皮擦的屏幕半径。滚轮缩放画布，Ctrl + 滚轮或 [ ] 调整半径。")
         self.sl_block, self.sp_block = self._slider_row(ml, "马赛克块", 3, 64, 12, " px")
         self.sl_blur, self.sp_blur = self._slider_row(ml, "模糊强度", 1, 60, 16, " px")
         self.sl_feather, self.sp_feather = self._slider_row(ml, "新笔迹羽化", 0, 100, 0, " %")
@@ -4569,7 +4586,7 @@ class MainWindow(QMainWindow):
             if k != 1 or sx != sy:
                 # 先把原笔迹移入新图的坐标系，避免小图采样时把旧图右下角的笔迹裁掉。
                 stroke.points = [(x * sx, y * sy) for x, y in stroke.points]
-                stroke.radius = max(1., min(300., k * stroke.radius))
+                stroke.radius = core.stroke_radius(k * stroke.radius)
             stroke.placement = (at.x(), at.y(), max(1., frame.width * sx),
                                 max(1., frame.height * sy), frame.angle)
             ml.strokes.append(stroke)
@@ -4707,7 +4724,7 @@ class MainWindow(QMainWindow):
         self.sl_brush.blockSignals(False)
         self.lbl_brush.setText(f"笔刷 {v}px")
         self._schedule_save()
-        self._status(f"笔刷大小 {v} px")
+        self._status(f"笔刷屏幕半径 {v} px")
 
     def _status(self, text: str):
         self.statusBar().showMessage(text, 4000)

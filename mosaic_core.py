@@ -14,6 +14,15 @@ from pathlib import Path
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 PNG_TEXT_TYPES = {b"tEXt", b"zTXt", b"iTXt"}
 
+# 面板显示屏幕半径，笔迹保存原图半径。2000% 下最小为 4 / 20，
+# 超长图适应窗口时可能比滚轮缩放的 5% 下限还小。
+MIN_STROKE_RADIUS = 0.2
+MAX_STROKE_RADIUS = 100_000.0
+
+
+def stroke_radius(value: float) -> float:
+    return max(MIN_STROKE_RADIUS, min(MAX_STROKE_RADIUS, value))
+
 
 @dataclass
 class Stroke:
