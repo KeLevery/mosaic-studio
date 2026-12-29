@@ -30,7 +30,7 @@ import tempfile
 import weakref
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 
@@ -345,6 +345,7 @@ QPushButton#primary:hover { background: #3b7bf5; }
 QPushButton#primary:pressed { background: #2560d4; }
 QPushButton#primary:disabled { background: #33405a; color: #8a94a6; }
 QLabel#hint { color: #7d8695; font-size: 11px; }
+QLabel#paintHint { color: #aeb9c8; font-size: 12px; }
 QLabel#sectionTitle { color: #8b95a3; font-size: 11px; font-weight: 600; }
 QListWidget { background: #1e2228; border: none; border-right: 1px solid #2c323a; outline: none; }
 QListWidget::item { padding: 7px 8px; border-radius: 6px; margin: 2px 6px; color: #b9c1cb; }
@@ -425,6 +426,7 @@ class RasterItem(QGraphicsItem):
         self.name = name
         # 图层拥有图元。反向关联使用弱引用，切图或撤销时立即释放旧图层和整幅位图。
         self._owner = weakref.ref(owner) if owner is not None else None
+        self.preview_hidden = False
         self._rect = QRectF(0, 0, img.width(), img.height())
         # 没有这个标志 exposedRect 永远是整张图，每次局部刷新都会重画全图
         self.setFlag(QGraphicsItem.ItemUsesExtendedStyleOption, True)
@@ -438,6 +440,8 @@ class RasterItem(QGraphicsItem):
         return self._rect
 
     def paint(self, painter, option, widget=None):
+        if self.preview_hidden:
+            return
         r = option.exposedRect.intersected(self._rect)
         if r.isEmpty():
             return
@@ -782,6 +786,9 @@ class StrokeTextItem(QGraphicsItem):
     def _recalc(self):
         self.prepareGeometryChange()
         font = QFont(self.family)
+        # 画作按原图像素排版。固定为 Windows 100% 下的度量方式，防止换到
+        # 高 DPI 显示器后 Qt 自动改变字宽、行高和气泡里的文字位置。
+        font.setHintingPreference(QFont.PreferFullHinting)
         font.setPixelSize(max(6, int(self.size)))
         font.setBold(self.bold)
         fm = QFontMetricsF(font)
@@ -1295,7 +1302,9 @@ class StrokeTextItem(QGraphicsItem):
             path.addRect(overflow)
         cx = self._rect.center().x()
         ry = self._rect.top() - self._rot_offset()
-        path.addRect(QRectF(cx - r, ry - r, r * 2, r * 2))
+        # 旋转柄是圆形，小视图下避免外接矩形的四角挡住旁边的爱心。
+        rot_r = self._handle_radius() * 1.25
+        path.addEllipse(QPointF(cx, ry), rot_r, rot_r)
         return path
 
     # ------------------------------------------------------------ 控制柄
@@ -1335,6 +1344,9 @@ class StrokeTextItem(QGraphicsItem):
                 and abs(d.y()) < min(r, self._rect.height() * .28)):
             return None
         name, pt = min(self._handle_points(), key=lambda pair: (p - pair[1]).manhattanLength())
+        if name == "rot":
+            d = p - pt
+            return name if math.hypot(d.x(), d.y()) <= self._handle_radius() * 1.25 else None
         if abs(p.x() - pt.x()) <= r and abs(p.y() - pt.y()) <= r:
             return name
         return None
@@ -1868,6 +1880,7 @@ class Canvas(QGraphicsView):
     text_new_requested = Signal(QPointF)
     brush_changed = Signal(int)
     zoom_changed = Signal(float)
+    history_restored = Signal()
     view_changed = Signal()
     layers_resetting = Signal()
     layers_changed = Signal()
@@ -1879,7 +1892,7 @@ class Canvas(QGraphicsView):
                             QPainter.TextAntialiasing)
         self.setDragMode(QGraphicsView.NoDrag)
         self.setTransformationAnchor(QGraphicsView.NoAnchor)
-        self.setResizeAnchor(QGraphicsView.NoAnchor)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setAlignment(Qt.AlignCenter)
         self.setBackgroundBrush(QBrush(QColor("#15181c")))
         self.setFrameShape(QFrame.NoFrame)
@@ -1925,9 +1938,11 @@ class Canvas(QGraphicsView):
         self._base_fx_cache: dict = {}
         self._sample_cache = {}
         self._active: core.Stroke | None = None
+        self._brush_button = Qt.NoButton
+        self._brush_started = False
+        self._brush_wheel = 0
         self._rect_start: QPointF | None = None
         self._peeking = False
-        self._peek_vis: list[tuple] = []
         self._panning = False
         self._pan_from = QPointF()
         self._space = False
@@ -1936,6 +1951,7 @@ class Canvas(QGraphicsView):
         self._drag_start = None
         self._before_drag = None
         self._dirty = False
+        self._had_marks = False
         self.mask_editor = BlackMaskEditor(self)
         self._auto_fit = True
         self._hint_text_new = False
@@ -1996,18 +2012,19 @@ class Canvas(QGraphicsView):
         # 和 Krita / GIMP 一样：笔刷/橡皮擦圆圈做成系统光标，由系统绘制，
         # 移动速度与窗口外完全一致，也不会触发画布重绘。
         d = 2 * self.brush
-        eraser = (self.tool == "eraser")
+        eraser = self.tool == "eraser" or (self._active is not None and self._active.effect == "erase")
+        cursor_tool = "eraser" if eraser else self.tool
         if d <= 240:
             self.cursor_item.setVisible(False)
             if self.cursor_ring is not None:
                 self.cursor_ring.setVisible(False)
-            key = (self.tool, d, self.devicePixelRatioF())
+            key = (cursor_tool, d, self.devicePixelRatioF())
             if self._cursor_key != key:
                 self._cursor_key = key
                 self.viewport().setCursor(self._brush_cursor(d, eraser=eraser))
             return
         # 超大笔刷超出系统光标尺寸，退回场景内画圈 + 十字光标
-        big_key = (self.tool, "big")
+        big_key = (cursor_tool, "big")
         if self._cursor_key != big_key:
             self._cursor_key = big_key
             self.viewport().setCursor(Qt.CrossCursor)
@@ -2063,18 +2080,19 @@ class Canvas(QGraphicsView):
         if self._peeking or self.base_img is None:
             return
         self._peeking = True
-        self._peek_vis = [(ml.item, ml.item.isVisible()) for ml in self.mosaic_layers]
-        for it, _v in self._peek_vis:
-            it.setVisible(False)
+        # 对比只影响视口绘制。图层可见性还会写入撤销记录、草稿及导出状态。
+        for ml in self.mosaic_layers:
+            ml.item.preview_hidden = True
+        self.viewport().update()
         self.message.emit("预览原图（松开 ` 键恢复打码）")
 
     def _end_peek(self):
         if not self._peeking:
             return
         self._peeking = False
-        for it, v in self._peek_vis:
-            it.setVisible(v)
-        self._peek_vis.clear()
+        for ml in self.mosaic_layers:
+            ml.item.preview_hidden = False
+        self.viewport().update()
 
     @property
     def layer_item(self) -> RasterItem | None:
@@ -2108,9 +2126,14 @@ class Canvas(QGraphicsView):
         self._base_fx_cache = {}
         self._sample_cache.clear()
         self._active = None
+        self._brush_button = Qt.NoButton
+        self._brush_started = False
+        self._brush_wheel = 0
+        self._auto_fit = True
+        self._fit_timer.stop()
+        self._effect_timer.stop()
         self._rect_start = None
         self._peeking = False
-        self._peek_vis.clear()
         self._drag_text = None
         self._dirty = False
         self._space = False
@@ -2157,29 +2180,40 @@ class Canvas(QGraphicsView):
             if not engine.use_regions():
                 engine.effect_image(self.effect, self.block, self.blur_r)
 
-    def fit(self):
-        if self.base_img is None:
-            return
-        self._auto_fit = True
+    def _fit_scale(self):
         w, h = self.base_img.size
         vw = max(1, self.viewport().width() - 8)
         vh = max(1, self.viewport().height() - 8)
-        s = min(vw / w, vh / h, 1.0)
-        self.setTransform(QTransform().scale(s, s))
-        self.centerOn(w / 2, h / 2)
-        self._sync_cursor()
+        return min(vw / w, vh / h, 1.0)
+
+    def _place_view(self, zoom, spot, at=None, *, fit=False):
+        """把原图 spot 固定在视口 at，省略 at 时使用视口中心。"""
+        self._fit_timer.stop()
+        self._auto_fit = fit
+        center = QRectF(self.viewport().rect()).center()
+        offset = spot * zoom - (center if at is None else at)
+        # 滚动条只收整数，余下的亚像素交给视图变换，避免连续放大后漂移。
+        x, y = round(offset.x()), round(offset.y())
+        self.setTransform(QTransform(zoom, 0, 0, zoom, x - offset.x(), y - offset.y()))
+        self.horizontalScrollBar().setValue(x)
+        self.verticalScrollBar().setValue(y)
+        self._sync_cursor(spot if at is not None else None)
         self._refresh_handles()
-        self.zoom_changed.emit(self.zoom_factor())
+        self.zoom_changed.emit(zoom)
+        self.view_changed.emit()
+
+    def manual_view(self):
+        if not self._auto_fit and self.base_img is not None:
+            center = QRectF(self.viewport().rect()).center()
+            return self.zoom_factor(), self.viewportTransform().inverted()[0].map(center)
+
+    def fit(self):
+        if self.base_img is not None:
+            self._place_view(self._fit_scale(), self.img_item.boundingRect().center(), fit=True)
 
     def zoom_100(self):
-        self._auto_fit = False
-        self.setTransform(QTransform())
-        if self.base_img:
-            w, h = self.base_img.size
-            self.centerOn(w / 2, h / 2)
-        self._sync_cursor()
-        self._refresh_handles()
-        self.zoom_changed.emit(self.zoom_factor())
+        if self.base_img is not None:
+            self._place_view(1., self.img_item.boundingRect().center())
 
     def zoom_factor(self) -> float:
         return self.transform().m11()
@@ -2188,6 +2222,7 @@ class Canvas(QGraphicsView):
         super().resizeEvent(e)
         if self._auto_fit and self.base_img is not None:
             self.fit()
+            return
         self._sync_cursor()
         self._refresh_handles()
         self.view_changed.emit()
@@ -2293,21 +2328,34 @@ class Canvas(QGraphicsView):
         self.active_mosaic.engine.rebuild(self.active_mosaic.strokes)
         self.active_mosaic.item.update()
 
+    def _brush_area_changed(self, ml, rect):
+        if rect.isEmpty():
+            return
+        if not self._brush_started:
+            # 落笔位置可能在画布外，真正进入图片才占用撤销记录、显示图层。
+            self.snapshot()
+            self._brush_started = True
+            if not ml.item.isVisible():
+                ml.item.setVisible(True)
+                self.layers_changed.emit()
+                self.message.emit(f"已自动显示 {ml.name}")
+            self.mark_edited()
+        ml.item.update(QRectF(rect))
+
     def _paint_point(self, pt):
         ml = self.active_mosaic
-        if ml is None:
-            return
-        r = ml.engine.add_point(pt)
-        if not r.isEmpty():
-            ml.item.update(QRectF(r))
+        if ml is not None:
+            self._brush_area_changed(ml, ml.engine.add_point(pt))
 
-    def _finish_stroke(self):
+    def _finish_brush_part(self):
         ml = self.active_mosaic
         if ml is None:
             return
-        r = ml.engine.finish()
-        if not r.isEmpty():
-            ml.item.update(QRectF(r))
+        self._brush_area_changed(ml, ml.engine.finish())
+        if not ml.engine.stroke_preview_rect().isEmpty():
+            # 收笔后点集不再改变，连续撤销快照可以安全复用。
+            self._active.points = tuple(self._active.points)
+            ml.strokes.append(self._active)
 
     def _clear_live(self):
         self._cancel_rect()
@@ -2329,8 +2377,11 @@ class Canvas(QGraphicsView):
     # ---------------------------------------------------------------- 撤销
 
     def mark_edited(self):
-        if not self._dirty:
+        # 只在首次变更或画布跨过“空白”状态时刷新列表，拖动文字时不反复筛选。
+        marked = self._brush_started or self.has_marks()
+        if not self._dirty or self._had_marks != marked:
             self._dirty = True
+            self._had_marks = marked
             self.edited.emit()
 
     def _state(self):
@@ -2342,6 +2393,7 @@ class Canvas(QGraphicsView):
         )
 
     def snapshot(self, before=None):
+        self._end_peek()
         self._undo.append(self._state() if before is None else before)
         if len(self._undo) > 40:
             self._undo.pop(0)
@@ -2408,10 +2460,13 @@ class Canvas(QGraphicsView):
         self._redo.append(self._state())
         self._restore(self._undo.pop())
         self.mark_edited()
+        self.history_restored.emit()
         self.message.emit("已撤销")
 
     def redo(self):
         self.finish_accent(cancel=True)
+        if self._active is not None:
+            self._commit_brush()
         self.mask_editor.finish(cancel=True)
         if not self._redo:
             self.message.emit("没有可重做的操作")
@@ -2419,6 +2474,7 @@ class Canvas(QGraphicsView):
         self._undo.append(self._state())
         self._restore(self._redo.pop())
         self.mark_edited()
+        self.history_restored.emit()
         self.message.emit("已重做")
 
     # ---------------------------------------------------------------- 工具
@@ -2445,10 +2501,15 @@ class Canvas(QGraphicsView):
             self.scene().clearSelection()
             self.mask_editor.select_latest()
 
-    def set_brush(self, value: int):
-        self.brush = max(4, min(300, int(value)))
+    def set_brush(self, value: int, scene_pos=None):
+        if scene_pos is None:
+            self._brush_wheel = 0
+        value = max(4, min(300, int(value)))
+        if value == self.brush:
+            return
+        self.brush = value
         self.brush_changed.emit(self.brush)
-        self._sync_cursor()
+        self._sync_cursor(scene_pos)
 
     # ---------------------------------------------------------------- 事件
 
@@ -2459,41 +2520,42 @@ class Canvas(QGraphicsView):
 
     def drawForeground(self, painter, rect):
         super().drawForeground(painter, rect)
-        self.mask_editor.draw(painter)
+        if not self._peeking:
+            self.mask_editor.draw(painter)
 
     def wheelEvent(self, e):
         if self.base_img is None:
             return
         e.accept()
         delta = e.angleDelta().y() or e.pixelDelta().y()
-        # 过滤横向滚动和触控板结束事件。涂抹途中保持本笔的坐标系与半径一致。
-        if not delta or self._active is not None:
+        # 忽略横向滚动、触控板开始和结束时的零位移事件。
+        if not delta:
             return
+        if self._fit_timer.isActive():
+            self.fit()
         if e.modifiers() & Qt.ControlModifier:
-            self.set_brush(self.brush + (3 if delta > 0 else -3))
+            # 普通滚轮一格为 120，精密滚轮分多次上报，累计后再调笔刷。
+            self._brush_wheel += delta
+            step = math.trunc(self._brush_wheel / 40)
+            self._brush_wheel -= step * 40
+            if step:
+                self.set_brush(self.brush + step, self._scene_pt(e))
             return
-        factor = 1.15 if delta > 0 else 1 / 1.15
+        self._brush_wheel = 0
+        factor = 1.15 ** max(-50, min(50, delta / 120))
         zoom = self.zoom_factor()
-        s = max(0.05, min(20.0, zoom * factor))
+        s = max(min(0.05, self._fit_scale(), zoom), min(20.0, zoom * factor))
         if s == zoom:
             return
-        self._auto_fit = False
-        # 按滚轮事件位置锚定原图。滚动条只收整数，余下的亚像素交给视图变换，
-        # 避免连续放大后笔尖下的点漂移。
-        spot = self._scene_pt(e)
-        offset = spot * s - e.position()
-        x, y = round(offset.x()), round(offset.y())
-        self.setTransform(QTransform(s, 0, 0, s, x - offset.x(), y - offset.y()))
-        self.horizontalScrollBar().setValue(x)
-        self.verticalScrollBar().setValue(y)
-        self._sync_cursor(spot)
-        self._refresh_handles()
-        self.zoom_changed.emit(self.zoom_factor())
-        self.view_changed.emit()
+        self._place_view(s, self._scene_pt(e), e.position())
 
     def mousePressEvent(self, e):
         if self.base_img is None:
             return super().mousePressEvent(e)
+        if self._active is not None or self._panning:
+            # 同时按下多个鼠标键时，保留发起拖动的那一个。
+            e.accept()
+            return
         if self._accent_drag:
             if e.button() == Qt.RightButton:
                 self.finish_accent(cancel=True)
@@ -2504,6 +2566,9 @@ class Canvas(QGraphicsView):
             self._panning = True
             self._auto_fit = False
             self._pan_from = e.position().toPoint()
+            if self.cursor_item is not None:
+                self.cursor_item.hide()
+                self.cursor_ring.hide()
             self.viewport().setCursor(Qt.ClosedHandCursor)
             self.view_changed.emit()
             e.accept()
@@ -2516,9 +2581,8 @@ class Canvas(QGraphicsView):
             self._cancel_rect()
             e.accept()
             return
-        if e.button() == Qt.RightButton and self.tool in ("brush", "eraser"):
-            return super().mousePressEvent(e)
-        if e.button() != Qt.LeftButton:
+        quick_erase = e.button() == Qt.RightButton and self.tool == "brush"
+        if e.button() != Qt.LeftButton and not quick_erase:
             return super().mousePressEvent(e)
 
         sp = self._scene_pt(e)
@@ -2528,24 +2592,23 @@ class Canvas(QGraphicsView):
             return
 
         if self.tool in ("brush", "eraser"):
-            if self.active_mosaic is None:
+            ml = self.active_mosaic
+            if ml is None:
+                return
+            fx = "erase" if quick_erase or self.tool == "eraser" else self.effect
+            if fx == "erase" and not ml.strokes:
+                self.message.emit("当前打码层没有可擦除的笔迹")
+                e.accept()
                 return
             self._end_peek()
-            self.snapshot()
-            ml = self.active_mosaic
-            if not ml.item.isVisible():
-                ml.item.setVisible(True)
-                self.layers_changed.emit()
-                self.message.emit(f"已自动显示 {ml.name}")
             if ml._src_dirty:
                 self._refresh_single_mosaic_source(ml)
-            fx = "erase" if self.tool == "eraser" else self.effect
+            self._brush_button = e.button()
             self._active = core.Stroke(fx, [(sp.x(), sp.y())], self._brush_radius(),
                                        self.block, self.blur_r, float(self.feather))
             ml.engine.begin(self._active)
             self._paint_point((sp.x(), sp.y()))
             self._sync_cursor(sp)
-            self.mark_edited()
             e.accept()
             return
 
@@ -2587,6 +2650,24 @@ class Canvas(QGraphicsView):
         super().mousePressEvent(e)
         e.accept()
 
+    def _extend_brush(self, sp: QPointF, *, final=False):
+        last = self._active.points[-1]
+        # 平时按屏幕距离采样，松手时补上系统可能合并掉的最后一段移动。
+        distance = math.hypot(sp.x() - last[0], sp.y() - last[1]) * self.zoom_factor()
+        if distance < (0.25 if final else 2.0):
+            return
+        radius = self._brush_radius()
+        if not math.isclose(self._active.radius, radius):
+            # 中途缩放或改笔径只影响后半段，共用按下鼠标时的一次撤销快照。
+            next_part = replace(self._active, points=[last], radius=radius)
+            self._finish_brush_part()
+            self._active = next_part
+            self.engine.begin(next_part)
+            self._paint_point(last)
+        point = (sp.x(), sp.y())
+        self._active.points.append(point)
+        self._paint_point(point)
+
     def mouseMoveEvent(self, e):
         if self._accent_drag:
             self._accent_drag.move(self, self._scene_pt(e))
@@ -2609,12 +2690,10 @@ class Canvas(QGraphicsView):
             e.accept()
             return
         if self._active is not None:
-            last = self._active.points[-1]
-            # 按屏幕距离采样：约 2 屏幕像素一个点，再由引擎做曲线平滑
-            min_d = max(0.5, 2.0 / max(0.01, self.zoom_factor()))
-            if (sp.x() - last[0]) ** 2 + (sp.y() - last[1]) ** 2 >= min_d ** 2:
-                self._active.points.append((sp.x(), sp.y()))
-                self._paint_point((sp.x(), sp.y()))
+            if e.buttons() & self._brush_button:
+                self._extend_brush(sp)
+            else:
+                self._commit_brush()
             self._sync_cursor(sp)
             e.accept()
             return
@@ -2652,7 +2731,10 @@ class Canvas(QGraphicsView):
             p0 = self._rect_start
             p1 = self._scene_pt(e)
             self._cancel_rect()
-            if abs(p1.x() - p0.x()) >= 2.0 or abs(p1.y() - p0.y()) >= 2.0:
+            rect = QRectF(p0, p1).normalized()
+            rect.setWidth(max(1., rect.width()))
+            rect.setHeight(max(1., rect.height()))
+            if max(rect.width(), rect.height()) >= 2 and rect.intersects(self.img_item.boundingRect()):
                 ml = self.active_mosaic
                 if ml is not None:
                     self.snapshot()
@@ -2679,7 +2761,11 @@ class Canvas(QGraphicsView):
             return
 
         if self._active is not None:
-            self._commit_brush()
+            if e.button() == self._brush_button:
+                sp = self._scene_pt(e)
+                self._extend_brush(sp, final=True)
+                self._commit_brush()
+                self._sync_cursor(sp)
             e.accept()
             return
 
@@ -2693,19 +2779,22 @@ class Canvas(QGraphicsView):
             self._drag_start = None
 
     def _commit_brush(self):
-        self._finish_stroke()
+        self._finish_brush_part()
         ml = self.active_mosaic
-        if self._active.points and ml is not None:
-            # 收笔后点集不再改变，连续撤销快照可以安全复用。
-            self._active.points = tuple(self._active.points)
-            ml.strokes.append(self._active)
         self._active = None
+        self._brush_button = Qt.NoButton
         self._clear_live()
+        if not self._brush_started:
+            return
+        self._brush_started = False
         if ml is not None and any(m.item.zValue() > ml.item.zValue() for m in self.mosaic_layers):
             self.sync_mosaic_sources(above_z=ml.item.zValue())
         self.mark_edited()
 
     def mouseDoubleClickEvent(self, e):
+        if self.tool in ("brush", "eraser"):
+            self.mousePressEvent(e)
+            return
         if self.tool == "text" and e.button() == Qt.LeftButton:
             sp = self.mapToScene(e.position().toPoint())
             hit = self._text_at(sp)
@@ -2856,12 +2945,16 @@ class Canvas(QGraphicsView):
 
     def focusOutEvent(self, e):
         # 切走窗口时松开按键可能收不到 keyRelease，这里兜底
+        if self._active is not None:
+            self._commit_brush()
         self.finish_accent()
         self.mask_editor.finish()
         self._space = False
         self._panning = False
+        self._brush_wheel = 0
         self._end_peek()
         self._cancel_rect()
+        self._restore_brush_cursor()
         super().focusOutEvent(e)
 
     # ---------------------------------------------------------------- 文字
@@ -3110,6 +3203,7 @@ class BatchExportDialog(QDialog):
         v.setSpacing(10)
 
         self._running = self._stop = False
+        self.completed = frozenset()
         tip = QLabel("仅输出「马赛克」成图。未打码的图片将按原样输出。"
                      if win.masked_only else "双份导出。「无信息」版本不含黑幕、模糊和马赛克。")
         tip.setObjectName("hint")
@@ -3298,6 +3392,8 @@ class BatchExportDialog(QDialog):
         if skipped or errs:
             self.lbl_sum.setText(f"已导出 {ok} 张，失败 {len(errs)} 张，未开始 {skipped} 张")
         else:
+            if not self._stop:
+                self.completed = frozenset(targets)
             self.lbl_sum.setText(f"全部完成，已导出 {ok} 张（共 {ok if self.win.masked_only else ok*2} 个文件）")
         if errs:
             QMessageBox.warning(self, APP_NAME, "部分图片导出失败：\n" + "\n".join(errs[:10]))
@@ -3313,7 +3409,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(WINDOW_TITLE)
         self.resize(1360, 880)
-        self.setMinimumSize(1080, 700)
+        self.setMinimumSize(860, 540)
         self.setAcceptDrops(True)
 
         self._export_workers = min(4, max(2, os.cpu_count() or 2))
@@ -3340,6 +3436,7 @@ class MainWindow(QMainWindow):
         self._export_states: dict[Path, tuple | None] = {}
         self._output_names: dict[Path, str] = {}
         self._source_stamps = {}
+        self._views: dict[Path, tuple[float, QPointF]] = {}
         self._draft_path = None
         self._draft_keys = {}
         self._copied = None
@@ -3367,6 +3464,7 @@ class MainWindow(QMainWindow):
 
         self.canvas = Canvas(self)
         self.canvas.edited.connect(self._on_canvas_edited)
+        self.canvas.history_restored.connect(self._save_current_edit)
         self.canvas.message.connect(self._status)
         self.canvas.text_selected.connect(self._on_text_selected)
         self.canvas.accent_changed.connect(self._sync_accent_panel)
@@ -3380,6 +3478,9 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(False)
         self._build_inline_editor()
         self._load_settings()
+        # 切换外接屏、远程桌面或系统缩放后，旧窗口可能大于当前可用桌面。
+        if not self.isMaximized():
+            self.resize(self.size().boundedTo(self.screen().availableSize() - QSize(24, 48)))
         self._sync_output_labels()
 
     # ---------------------------------------------------------------- 内联编辑
@@ -3516,6 +3617,11 @@ class MainWindow(QMainWindow):
         self.canvas.setFocus()
 
     def eventFilter(self, obj, ev):
+        if (obj is getattr(self, "search", None) and ev.type() == QEvent.KeyPress
+                and ev.key() == Qt.Key_Escape):
+            self.search.clear()
+            self.canvas.setFocus()
+            return True
         if obj is getattr(self, "txt_content", None):
             if ev.type() == QEvent.FocusIn:
                 item = self.canvas.selected_text()
@@ -3542,6 +3648,7 @@ class MainWindow(QMainWindow):
         bar = QToolBar()
         bar.setMovable(False)
         self.addToolBar(bar)
+        self._toolbar_labels = []
 
         def act(text, slot, tip="", checkable=False, icon=None):
             b = QToolButton()
@@ -3550,6 +3657,8 @@ class MainWindow(QMainWindow):
             if icon:
                 b.setIcon(ui.icon(icon))
                 b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if text else Qt.ToolButtonIconOnly)
+                if text:
+                    self._toolbar_labels.append(b)
             if slot:
                 b.clicked.connect(slot)
             if checkable:
@@ -3666,7 +3775,9 @@ class MainWindow(QMainWindow):
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索文件名")
         self.search.setClearButtonEnabled(True)
-        self.search.setToolTip("按文件名筛选  Ctrl+F")
+        self.search.setToolTip("Ctrl+F 搜索文件名，Enter 打开匹配的图片，Esc 清空搜索")
+        self.search.returnPressed.connect(self._open_search_result)
+        self.search.installEventFilter(self)
         self.search.setMinimumWidth(0)
         self.file_filter = QComboBox()
         self.file_filter.addItems(["全部", "待导出", "已导出", "未编辑"])
@@ -3793,7 +3904,7 @@ class MainWindow(QMainWindow):
         self.b_text = QPushButton("嵌字")
         self.b_mask = QPushButton("调整黑幕   V")
         self.b_mask.setToolTip("拖内部移动，拖方点缩放，拖圆点旋转。选中后可精调角度和羽化。")
-        self.b_brush.setToolTip("自由涂抹打码  快捷键 1（按住 ` 键可临时对比原图）")
+        self.b_brush.setToolTip("左键涂抹，按住右键临时擦除，按住 ` 对比原图。快捷键 1")
         self.b_rect.setToolTip("拖出矩形打码，按 Alt 可在已有黑幕上再画一块。右键或 Esc 取消。快捷键 R")
         self.b_eraser.setToolTip("局部擦除当前打码层的马赛克（支持羽化）  快捷键 E")
         self.b_text.setToolTip("双击空白新建文字，双击已有文字编辑  快捷键 2")
@@ -3940,8 +4051,7 @@ class MainWindow(QMainWindow):
         self.sl_block.valueChanged.connect(lambda _x: (self._warm_timer.start(), self._schedule_save()))
         self.sl_blur.valueChanged.connect(lambda _x: (self._warm_timer.start(), self._schedule_save()))
 
-        self.sl_brush.valueChanged.connect(lambda x: self.canvas.set_brush(x))
-        self.sp_brush.valueChanged.connect(lambda x: self.canvas.set_brush(x))
+        self.sl_brush.valueChanged.connect(self.canvas.set_brush)
         self.sl_block.valueChanged.connect(lambda x: (setattr(self.canvas, "block", x),
                                                        self.sp_block.setValue(x)))
         self.sp_block.valueChanged.connect(lambda x: (setattr(self.canvas, "block", x),
@@ -3951,11 +4061,12 @@ class MainWindow(QMainWindow):
         self.sp_blur.valueChanged.connect(lambda x: (setattr(self.canvas, "blur_r", float(x)),
                                                      self.sl_blur.setValue(x)))
         paint.addWidget(g_mosaic)
-        usage = QLabel("R 框选   ·   H 黑幕   ·   V 调整黑幕\n拖动方点缩放，拖动上方圆点旋转。\n按住 Alt 可在已有黑幕上再画一块。")
-        usage.setObjectName("hint")
-        usage.setContentsMargins(7, 3, 4, 6)
-        usage.setWordWrap(True)
-        paint.addWidget(usage)
+        self.paint_hint = QLabel()
+        self.paint_hint.setObjectName("paintHint")
+        self.paint_hint.setContentsMargins(7, 3, 4, 6)
+        self.paint_hint.setWordWrap(True)
+        self._update_paint_hint()
+        paint.addWidget(self.paint_hint)
 
         # —— 图层
         g_layer = QGroupBox("图层（越靠上优先级越高）")
@@ -4504,6 +4615,15 @@ class MainWindow(QMainWindow):
         self.search.setFocus()
         self.search.selectAll()
 
+    def _open_search_result(self):
+        if not self._visible_rows:
+            self._status("没有匹配的图片，按 Esc 清空搜索")
+            return
+        if self.index not in self._visible_rows:
+            self._load_index(min(self._visible_rows))
+        if self.index in self._visible_rows:
+            self.canvas.setFocus()
+
     def _tab_changed(self, page):
         if page == 0 and self.canvas.tool == "text":
             self._set_tool(self._last_paint_tool)
@@ -4665,6 +4785,15 @@ class MainWindow(QMainWindow):
                 spin.setValue(round(value))
                 spin.blockSignals(False)
 
+    def _update_paint_hint(self):
+        hints = {
+            "brush": "左键涂抹  ·  按住右键临时擦除\n滚轮缩放  ·  Ctrl + 滚轮调半径\n按住反引号对比原图  ·  0 适应窗口",
+            "eraser": "左键擦除当前打码层  ·  1 返回笔刷\nCtrl + 滚轮或 [ ] 调半径\n中键拖动画布  ·  0 适应窗口",
+            "rect": "拖出矩形  ·  右键或 Esc 取消\n按住 Alt 可在黑幕上再画一块\nH 切换黑幕  ·  V 调整黑幕",
+            "mask": "拖动内部移动，方点缩放，圆点旋转\n按住 Shift 等比缩放或吸附角度\n方向键微调  ·  Delete 删除黑幕",
+        }
+        self.paint_hint.setText(hints[self._last_paint_tool])
+
     def _set_tool(self, tool: str, from_hotkey: bool = False):
         if from_hotkey and self._typing():
             return
@@ -4676,19 +4805,19 @@ class MainWindow(QMainWindow):
         self.canvas.set_tool(tool)
         if tool != "text":
             self._last_paint_tool = tool
+            self._update_paint_hint()
         if not self._in_layer_click:
             self.tabs.setCurrentIndex(1 if tool == "text" else 0)
         tips = {
             "mask": "点选黑幕，拖动内部移动，方点缩放，圆点旋转。Shift 等比或吸附 15°，Delete 删除",
-            "brush": "笔刷打码：按住左键涂抹（按住 ` 键可临时对比原图）",
+            "brush": "左键涂抹，右键临时擦除。Ctrl + 滚轮调半径。",
             "rect": "框选打码：按住左键拖拽矩形，松手打码（右键/Esc 取消）",
             "eraser": "橡皮擦：局部擦除当前打码层的马赛克（[ / ] 调大小）",
             "text": "嵌字：双击空白处新建文字，双击文字就地修改",
         }
         self._status(tips.get(tool, ""))
-        if tool in ("text", "mask"):
-            # 焦点留给画布，否则双击会被右侧输入框抢走
-            self.canvas.setFocus()
+        # 切换工具后，空格和方向键直接操作画布。
+        self.canvas.setFocus()
 
     def _set_effect(self, effect: str):
         if self.canvas.tool in ("mask", "text", "eraser"):
@@ -4700,6 +4829,7 @@ class MainWindow(QMainWindow):
         self.b_pixel.setChecked(effect == "pixel")
         self.b_blur.setChecked(effect == "blur")
         self.b_black.setChecked(effect == "black")
+        self.canvas.setFocus()
         soft_note = ""
         if effect == "black" and int(self.canvas.feather) == 0:
             # 选「羽化黑幕」时如果羽化还是 0（硬边），默认给 60% 的柔和边缘；想要硬黑块把羽化拉回 0 即可
@@ -5799,9 +5929,9 @@ class MainWindow(QMainWindow):
         if clicked is b_go:
             return True
         if clicked is b_exp:
-            self.open_batch_export()
-            still = [p for p in pending if p not in self._exported]
-            return len(still) == 0
+            # 只认本次批量导出的结果。已有旧导出记录时，取消也必须留在原画布。
+            completed = self.open_batch_export()
+            return bool(completed) and all(p in completed and p in self._exported for p in pending)
         return False
 
     def switch_folder(self, folder: Path, warn_empty: bool = False) -> bool:
@@ -5889,6 +6019,7 @@ class MainWindow(QMainWindow):
         self.index = -1
         self._edits.clear()
         self._empty_history.clear()
+        self._views.clear()
         self._source_stamps = {}
         self._show_draft()
         if draft:
@@ -6042,6 +6173,14 @@ class MainWindow(QMainWindow):
             self._exported.discard(cur)
         self._refresh_file_badge(self.index)
 
+    def _row_edited(self, row):
+        path = self.files[row]
+        if row == self.index and self.canvas.src_path == path:
+            # 当前页的暂存可能还是切图前的内容。擦空已导出的图也需重新导出。
+            return (self.canvas._brush_started or self.canvas.has_marks()
+                    or self._export_states.get(path) is not None)
+        return path in self._edits
+
     def _refresh_file_badge(self, row: int, update_counts=True):
         path = self.files[row]
         item = self.file_list.item(row)
@@ -6051,7 +6190,7 @@ class MainWindow(QMainWindow):
             mark = "… "
         elif path in self._exported:
             mark = "✓ "
-        elif path in self._edits or (row == self.index and self.canvas._dirty and self.canvas.has_marks()):
+        elif self._row_edited(row):
             mark = "● "
         else:
             mark = ""
@@ -6063,8 +6202,7 @@ class MainWindow(QMainWindow):
     def _filter_row(self, row):
         path = self.files[row]
         mode = self.file_filter.currentIndex()
-        edited = path in self._edits or (row == self.index and self.canvas._dirty and
-                                         (self.canvas.has_marks() or self.canvas._active is not None))
+        edited = self._row_edited(row)
         done = path in self._exported
         match = (mode == 0 or mode == 1 and edited and not done or
                  mode == 2 and done or mode == 3 and not edited)
@@ -6122,13 +6260,25 @@ class MainWindow(QMainWindow):
         if self.index >= 0 and self.index != i:
             self._step_direction = 1 if i > self.index else -1
             self._save_current_edit()
+            previous = self.files[self.index]
+            view = self.canvas.manual_view()
+            if view is None:
+                self._views.pop(previous, None)
+            else:
+                self._views[previous] = view
         self.index = i
         try:
-            self._source_stamps[path] = drafts.stamp(path)
+            stamp = drafts.stamp(path)
+            if self._source_stamps.get(path) != stamp:
+                self._views.pop(path, None)
+                self._empty_history.pop(path, None)
+            self._source_stamps[path] = stamp
         except OSError:
-            pass
+            self._views.pop(path, None)
         saved = self._edits.get(path) or self._empty_history.get(path)
         self.canvas.set_image(img, path, saved=saved)
+        if path in self._views:
+            self.canvas._place_view(*self._views[path])
 
         self.file_list.blockSignals(True)
         self.file_list.setCurrentRow(i)
@@ -6437,6 +6587,7 @@ class MainWindow(QMainWindow):
         dlg = BatchExportDialog(self)
         dlg.exec()
         dlg.deleteLater()
+        return dlg.completed
 
     def export_batch_paths(self, targets: list[Path], on_progress=None, stop_requested=None) -> tuple[int, list[str], Path | None]:
         """流水线 + 多核并行批量导出：主线程只做局部快速合成，PNG 压缩与写盘多核并发。"""
@@ -6711,9 +6862,10 @@ class MainWindow(QMainWindow):
             ws = data.get("window_size")
             if isinstance(ws, list) and len(ws) == 2:
                 try:
-                    w, h = max(1080, int(ws[0])), max(700, int(ws[1]))
+                    w = max(self.minimumWidth(), int(ws[0]))
+                    h = max(self.minimumHeight(), int(ws[1]))
                     self.resize(w, h)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
             if data.get("window_maximized"):
                 self.setWindowState(self.windowState() | Qt.WindowMaximized)
@@ -6764,6 +6916,10 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        style = Qt.ToolButtonIconOnly if self.width() < 1080 else Qt.ToolButtonTextBesideIcon
+        for button in self._toolbar_labels:
+            if button.toolButtonStyle() != style:
+                button.setToolButtonStyle(style)
         self._fit_split()
         if self.empty.isVisible():
             self.empty.setGeometry(self.canvas.rect())

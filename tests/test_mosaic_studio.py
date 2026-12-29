@@ -10,8 +10,8 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image, PngImagePlugin
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
-from PySide6.QtGui import QFocusEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QFocusEvent, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 import mosaic_studio as studio
 
@@ -250,6 +250,8 @@ class StudioTests(unittest.TestCase):
         Image.new("RGB", (600, 540), (112, 78, 80)).save(path)
         self.assertTrue(self.win.load_files([path, self.files[1]]))
         self.win.setAttribute(Qt.WA_DontShowOnScreen, True)
+        # 像素级拖动断言需要 600×540 的底图在 100% 下完整显示。
+        self.win.resize(1240, 780)
         self.win.show()
         self.app.processEvents()
         c = self.win.canvas
@@ -263,6 +265,220 @@ class StudioTests(unittest.TestCase):
         QTest.mouseMove(c.viewport(), c.mapFromScene(end))
         QTest.mouseRelease(c.viewport(), Qt.LeftButton, modifiers, c.mapFromScene(end))
         self.app.processEvents()
+
+    def wheel(self, pos, delta, mods=Qt.NoModifier, *, horizontal=0, pixels=0):
+        vp = self.win.canvas.viewport()
+        event = QWheelEvent(QPointF(pos), QPointF(vp.mapToGlobal(pos)), QPoint(0, pixels),
+                            QPoint(horizontal, delta), Qt.NoButton, mods, Qt.NoScrollPhase, False)
+        self.app.sendEvent(vp, event)
+        self.app.processEvents()
+
+    def brush_canvas(self, radius=24):
+        c = self.canvas_for_mouse()
+        self.win._set_tool("brush")
+        self.win._set_effect("black")
+        self.win.sl_feather.setValue(0)
+        c.set_brush(radius)
+        c.zoom_100()
+        return c
+
+    def test_wheel_keeps_anchor_circle_and_rendered_brush_in_sync(self):
+        c = self.brush_canvas()
+        vp = c.viewport()
+        pos = c.mapFromScene(QPointF(247, 206))
+        point = c.mapToScene(pos)
+        for steps in (3, -6, 3):
+            self.wheel(pos, 120 * steps)
+            zoom = c.zoom_factor()
+            self.assertLess((c.mapToScene(pos) - point).manhattanLength(), 1e-6)
+            self.assertEqual((c.brush, self.win.sp_brush.value(), self.win.sl_brush.value()), (24, 24, 24))
+            self.assertAlmostEqual(vp.cursor().pixmap().deviceIndependentSize().width(), 54, delta=1)
+            QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, pos)
+            self.assertAlmostEqual(c.strokes[-1].radius * zoom, 24)
+            layer = c.engine.layer
+            width = sum(layer.pixelColor(x, round(point.y())).alpha() for x in range(layer.width())) / 255
+            self.assertAlmostEqual(width * zoom, 48, delta=0.8)
+            c.undo()
+        self.assertAlmostEqual(c.zoom_factor(), 1.)
+        self.assertFalse(c.strokes)
+
+    def test_wheel_shortcuts_high_resolution_and_large_eraser(self):
+        c = self.brush_canvas(120)
+        pos = c.mapFromScene(QPointF(250, 260))
+        changes = []
+        c.brush_changed.connect(changes.append)
+        for mod in (Qt.NoModifier, Qt.ControlModifier):
+            self.wheel(pos, 0, mod)
+            self.wheel(pos, 0, mod, horizontal=-120)
+        self.assertEqual(changes, [])
+        self.assertEqual(c.zoom_factor(), 1)
+        for _ in range(4):
+            self.wheel(pos, 30, Qt.ControlModifier)
+        self.assertEqual(c.brush, 123)
+        self.assertEqual(c.zoom_factor(), 1)
+        self.assertEqual(changes, [121, 122, 123])
+        QTest.mouseClick(c.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
+        before = c.engine.layer.copy()
+        self.win._set_tool("eraser")
+        self.wheel(pos, 60)
+        self.wheel(pos, 0, pixels=60)
+        self.assertAlmostEqual(c.zoom_factor(), 1.15)
+        self.assertEqual(c.engine.layer, before)
+        self.assertTrue(c.cursor_item.isVisible() and c.cursor_ring.isVisible())
+        self.assertAlmostEqual(c.cursor_item.rect().width() * c.zoom_factor(), 246.)
+        self.assertAlmostEqual(c.cursor_ring.rect().width() * c.zoom_factor(), 247.2)
+        self.assertLess((c.cursor_item.rect().center() - c.mapToScene(pos)).manhattanLength(), 1e-6)
+        QTest.mouseClick(c.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
+        self.assertAlmostEqual(c.strokes[-1].radius * c.zoom_factor(), 123.)
+        self.assertEqual(c.engine.layer.pixelColor(250, 260).alpha(), 0)
+        self.wheel(pos, -120, Qt.ControlModifier)
+        self.assertEqual(c.brush, 120)
+        self.assertFalse(c.cursor_item.isVisible() or c.cursor_ring.isVisible())
+
+    def test_extreme_zoom_and_transformed_tiny_mask_round_trip(self):
+        c = self.brush_canvas(4)
+        w = self.win
+        pos = c.mapFromScene(QPointF(300, 270))
+        self.wheel(pos, 4800)
+        self.assertEqual(c.zoom_factor(), 20)
+        QTest.mouseClick(c.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
+        self.assertAlmostEqual(c.strokes[0].radius, .2)
+        self.assertGreater(c.engine.layer.pixelColor(300, 270).alpha(), 0)
+        w._set_tool("mask")
+        c.mask_editor.modify(dx=2)
+        self.assertAlmostEqual(c.strokes[0].placement[2], .4)
+        w._set_tool("brush")
+        self.wheel(pos, -6000)
+        self.assertEqual(c.zoom_factor(), .05)
+        c.set_brush(300)
+        w.sl_feather.setValue(100)
+        QTest.mousePress(c.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
+        self.assertIsNone(c.engine._dab_img)
+        QTest.mouseRelease(c.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
+        self.assertEqual(c.strokes[-1].radius, 6000)
+        self.assertGreater(c.engine.layer.pixelColor(300, 270).alpha(), 250)
+        before = c.render_full()
+        saved = self.root / "zoom.mosaic.json"
+        with patch.object(studio.QFileDialog, "getSaveFileName", return_value=(str(saved), "")):
+            self.assertTrue(w.save_draft())
+        with patch.object(w, "_refresh_folders"), patch.object(studio.QMessageBox, "warning") as warn:
+            self.assertTrue(w._read_draft(saved), str(warn.call_args))
+        self.assertEqual(c.render_full(), before)
+        self.assertEqual([s.radius for s in c.strokes], [.2, 6000])
+
+    def test_fast_drag_and_lost_release_never_extend_after_focus_change(self):
+        c = self.brush_canvas(8)
+        vp = c.viewport()
+        p, end = c.mapFromScene(QPointF(160, 175)), c.mapFromScene(QPointF(280, 175))
+        QTest.mousePress(vp, Qt.LeftButton, Qt.NoModifier, p)
+        QTest.mouseRelease(vp, Qt.LeftButton, Qt.NoModifier, end)
+        for x in (160, 230, 280):
+            self.assertEqual(c.engine.layer.pixelColor(x, 175).alpha(), 255)
+        for focus_out in (True, False):
+            QTest.mousePress(vp, Qt.LeftButton, Qt.NoModifier, p)
+            if focus_out:
+                self.app.sendEvent(c, QFocusEvent(QEvent.FocusOut))
+                self.assertIsNone(c._active)
+            pos = p + QPoint(80, 90)
+            event = QMouseEvent(QEvent.MouseMove, QPointF(pos), QPointF(vp.mapToGlobal(pos)),
+                                Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+            self.app.sendEvent(vp, event)
+            self.assertIsNone(c._active)
+            QTest.mouseRelease(vp, Qt.LeftButton, Qt.NoModifier, pos)
+            self.assertEqual(c.engine.layer.pixelColor(240, 265).alpha(), 0)
+
+    def test_quick_erase_restores_brush_and_one_undo(self):
+        c = self.brush_canvas(45)
+        vp = c.viewport()
+        pos = c.mapFromScene(QPointF(300, 270))
+        QTest.mouseClick(vp, Qt.RightButton, Qt.NoModifier, pos)
+        self.assertFalse(c.strokes or c._undo)
+        QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, pos)
+        before = c.render_full()
+        c.set_brush(10)
+        QTest.mousePress(vp, Qt.RightButton, Qt.NoModifier, pos)
+        self.assertEqual(c._cursor_key[0], "eraser")
+        QTest.mouseMove(vp, pos + QPoint(19, 0))
+        QTest.mouseRelease(vp, Qt.RightButton, Qt.NoModifier, pos + QPoint(30, 0))
+        self.assertEqual((c.tool, c.effect, c._cursor_key[0]), ("brush", "black", "brush"))
+        self.assertEqual(c.strokes[-1].effect, "erase")
+        self.assertEqual(c.engine.layer.pixelColor(330, 270).alpha(), 0)
+        c.undo()
+        self.assertEqual(c.render_full(), before)
+
+    def test_zoom_mid_stroke_uses_current_radius_and_undo_is_one_action(self):
+        c = self.brush_canvas()
+        vp = c.viewport()
+        pos = c.mapFromScene(QPointF(300, 270))
+        QTest.mousePress(vp, Qt.LeftButton, Qt.NoModifier, pos - QPoint(60, 0))
+        QTest.mouseMove(vp, pos)
+        self.wheel(pos, 360)
+        QTest.mouseRelease(vp, Qt.LeftButton, Qt.NoModifier, pos + QPoint(75, 0))
+        self.assertEqual(len(c.strokes), 2)
+        self.assertEqual(c.strokes[0].radius, 24)
+        self.assertAlmostEqual(c.strokes[1].radius * c.zoom_factor(), 24)
+        self.assertEqual(c.strokes[0].points[-1], c.strokes[1].points[0])
+        after = c.render_full()
+        c.undo()
+        self.assertFalse(c.strokes)
+        c.redo()
+        self.assertEqual(c.render_full(), after)
+
+    def test_peek_changes_only_viewport_and_does_not_leak_into_redo_or_export(self):
+        c = self.brush_canvas()
+        w = self.win
+        vp = c.viewport()
+        pos = c.mapFromScene(QPointF(302, 260))
+        QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, pos)
+        hidden = c.add_mosaic_layer()
+        c.set_layer_visible(hidden.item, False)
+        c.set_active_mosaic(c.mosaic_layers[0])
+        QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, pos + QPoint(85, 0))
+        before = c._state()
+        expected = c.render_full()
+
+        def pixel():
+            img = vp.grab().toImage()
+            return img.pixelColor(round(pos.x() * img.devicePixelRatioF()),
+                                  round(pos.y() * img.devicePixelRatioF())).getRgb()[:3]
+
+        self.assertEqual(pixel(), (0, 0, 0))
+        QTest.keyPress(c, Qt.Key_QuoteLeft)
+        self.assertEqual(pixel(), (112, 78, 80))
+        self.assertEqual(c._state(), before)
+        c.undo()
+        QTest.keyRelease(c, Qt.Key_QuoteLeft)
+        c.redo()
+        self.assertEqual(c._state(), before)
+        self.assertEqual([ml.item.isVisible() for ml in c.mosaic_layers], [True, False])
+        self.assertEqual(pixel(), (0, 0, 0))
+        c._begin_peek()
+        w.export_current()
+        w._flush_bg_exports()
+        self.assertFalse(c._peeking)
+        self.assertEqual(c.render_full(), expected)
+        self.assertIn(c.src_path, w._exported)
+
+    def test_margin_clicks_do_not_mark_or_discard_redo_but_strokes_can_enter_image(self):
+        c = self.brush_canvas(8)
+        vp = c.viewport()
+        pos = c.mapFromScene(QPointF(220, 205))
+        QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, pos)
+        c.undo()
+        self.wheel(pos, -960)
+        outside = c.mapFromScene(QPointF(-120, 208))
+        self.assertTrue(vp.rect().contains(outside))
+        QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, outside)
+        self.win._set_tool("rect")
+        self.drag(QPointF(-120, 208), QPointF(-60, 370))
+        self.assertFalse(c.strokes or c._undo)
+        self.assertEqual(len(c._redo), 1)
+        self.win._set_tool("brush")
+        QTest.mousePress(vp, Qt.LeftButton, Qt.NoModifier, outside)
+        QTest.mouseRelease(vp, Qt.LeftButton, Qt.NoModifier, pos)
+        self.assertEqual(len(c.strokes), 1)
+        self.assertEqual(c.engine.layer.pixelColor(10, 206).alpha(), 255)
+        self.assertFalse(c._redo)
 
     def test_black_mask_mouse_transform_cancel_and_undo(self):
         c = self.canvas_for_mouse()
@@ -391,6 +607,28 @@ class StudioTests(unittest.TestCase):
         c.undo()
         c.undo()
         self.assertEqual(c.texts[0].to_dict(), before)
+
+    def test_compact_toolbar_and_individual_hearts_at_small_zoom(self):
+        c = self.canvas_for_mouse()
+        w = self.win
+        w.resize(860, 620)
+        self.app.processEvents()
+        c.fit()
+        self.assertLess(c.zoom_factor(), .51)
+        self.assertTrue(w.btn_batch.isVisible() and w.btn_export.isVisible())
+        self.assertTrue(all(b.toolButtonStyle() == Qt.ToolButtonIconOnly for b in w._toolbar_labels))
+        w._comic_preset("pink")
+        w.ck_accents.setChecked(False)
+        w._comic_preset("trail")
+        for heart in c.texts[1:]:
+            self.assertIs(c._text_at(heart._scene_center()), heart)
+        near = c.texts[-2]
+        pos = c.mapFromScene(near._scene_center())
+        QTest.mouseClick(c.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
+        self.assertIs(c.selected_text(), near)
+        w.resize(1200, 740)
+        self.app.processEvents()
+        self.assertTrue(all(b.toolButtonStyle() == Qt.ToolButtonTextBesideIcon for b in w._toolbar_labels))
 
     def test_pink_letters_and_hearts_are_editable(self):
         c = self.canvas_for_mouse()
@@ -530,6 +768,104 @@ class StudioTests(unittest.TestCase):
         c.undo()
         c.undo()
         self.assertFalse(c.strokes)
+
+    def test_manual_zoom_and_pan_return_per_page_until_fit_or_new_group(self):
+        c = self.brush_canvas()
+        w = self.win
+        point = c.mapFromScene(QPointF(172, 195))
+        self.wheel(point, 840)
+        QTest.mousePress(c.viewport(), Qt.MiddleButton, Qt.NoModifier, point)
+        QTest.mouseMove(c.viewport(), point + QPoint(93, -51))
+        QTest.mouseRelease(c.viewport(), Qt.MiddleButton, Qt.NoModifier, point + QPoint(93, -51))
+        zoom, center = c.manual_view()
+        for _ in range(2):
+            w._toggle_focus_view()
+            self.app.processEvents()
+            self.assertLess((c.manual_view()[1] - center).manhattanLength() * zoom, 2)
+        w.next_image()
+        self.app.processEvents()
+        self.assertIsNone(c.manual_view())
+        w.prev_image()
+        self.app.processEvents()
+        self.assertAlmostEqual(c.zoom_factor(), zoom)
+        self.assertLess((c.manual_view()[1] - center).manhattanLength() * zoom, 2)
+        self.assertFalse(w._edits or c._dirty or c._undo)
+        c.fit()
+        w.next_image()
+        w.prev_image()
+        self.app.processEvents()
+        self.assertIsNone(c.manual_view())
+        self.wheel(point, 360)
+        w.next_image()
+        Image.new("RGB", (500, 470), "teal").save(w.files[0])
+        w.prev_image()
+        self.app.processEvents()
+        self.assertIsNone(c.manual_view())
+        self.wheel(point, 360)
+        w.next_image()
+        self.assertTrue(w._views)
+        self.assertTrue(w.load_files(self.files))
+        self.assertFalse(w._views)
+
+    def test_first_stroke_filter_and_export_badges_follow_undo_redo(self):
+        c = self.brush_canvas()
+        w = self.win
+        w.file_filter.setCurrentIndex(1)
+        self.assertFalse(w._visible_rows)
+        QTest.mouseClick(c.viewport(), Qt.LeftButton, Qt.NoModifier, c.mapFromScene(QPointF(200, 200)))
+        row = w.file_list.item(0)
+        self.assertTrue(row.text().startswith("●"))
+        self.assertEqual(w._visible_rows, {0})
+        c.undo()
+        self.assertFalse(row.text().startswith("●"))
+        self.assertFalse(w._visible_rows)
+        c.redo()
+        self.assertEqual(w._visible_rows, {0})
+        w.export_current()
+        w._flush_bg_exports()
+        self.assertTrue(row.text().startswith("✓"))
+        self.assertFalse(w._visible_rows)
+        c.undo()  # 已导出的图片清掉最后一个笔迹，也要重新导出
+        self.assertEqual(w._visible_rows, {0})
+        c.redo()
+        self.assertTrue(row.text().startswith("✓"))
+        self.assertFalse(w._visible_rows)
+
+    def test_cancel_batch_does_not_close_modified_draft_even_after_single_export(self):
+        w = self.win
+        saved = self.root / "pending.mosaic.json"
+        with patch.object(studio.QFileDialog, "getSaveFileName", return_value=(str(saved), "")):
+            self.assertTrue(w.save_draft())
+        self.draw_rect()
+        w.export_current()
+        w._flush_bg_exports()
+        self.assertIn(w.files[0], w._exported)
+        buttons = [object() for _ in range(4)]
+        with patch.object(studio, "QMessageBox") as boxes:
+            box = boxes.return_value
+            box.addButton.side_effect = buttons * 2
+            box.clickedButton.return_value = buttons[1]
+            with patch.object(studio.BatchExportDialog, "exec", return_value=studio.QDialog.Rejected):
+                self.assertFalse(w._confirm_switch_folder("关闭程序"))
+            with patch.object(studio.BatchExportDialog, "exec", lambda dlg: dlg._run_export()):
+                self.assertTrue(w._confirm_switch_folder("关闭程序"))
+
+    def test_search_enter_opens_result_and_escape_clears_only_search(self):
+        w = self.win
+        self.canvas_for_mouse()
+        w.file_filter.setCurrentIndex(3)
+        w._focus_search()
+        w.search.setText("none")
+        QTest.keyClick(w.search, Qt.Key_Return)
+        self.assertEqual(w.index, 0)
+        w.search.setText("1.png")
+        QTest.keyClick(w.search, Qt.Key_Return)
+        self.assertEqual(w.index, 1)
+        w._focus_search()
+        QTest.keyClick(w.search, Qt.Key_Escape)
+        self.assertEqual(w.search.text(), "")
+        self.assertEqual(w._visible_rows, {0, 1})
+        self.assertEqual(w.file_filter.currentIndex(), 3)
 
     def test_search_filter_navigation_and_focus(self):
         w = self.win
