@@ -1,12 +1,13 @@
 """mosaic_studio.py — 打码工坊（PySide6）
 
-给漫画/图片打码并嵌字，一次导出两份：
-    xxx_马赛克.png          带马赛克版（不含 ComfyUI 信息）
-    xxx_无信息.png          不带马赛克且清除 ComfyUI / EXIF 信息的纯净版
+给漫画/图片打码并嵌字，一次导出两份到独立子文件夹：
+    马赛克/xxx.png          带马赛克版（不含 ComfyUI 信息）
+    无信息/xxx.png          不带马赛克且清除 ComfyUI / EXIF 信息的纯净版
 
 快捷键：
     1 / R / E / 2  笔刷 / 框选 / 橡皮擦 / 嵌字
-    B / F          块状马赛克 / 高斯模糊
+    B / F / H      块状马赛克 / 高斯模糊 / 羽化黑幕
+    V              调整黑幕，方向键微移，Shift + 方向键移动 10px
     按住 `         临时隐藏打码层，对比原图
     [ / ]          笔刷变小 / 变大
     Ctrl+滚轮       调笔刷     滚轮  缩放画布
@@ -23,19 +24,22 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
+from threading import Event
 
 from PIL import Image, ImageOps
 from PySide6.QtCore import (
     QBuffer, QEvent, QIODevice, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QCursor, QFont, QFontMetricsF, QIcon, QImage, QImageReader, QKeySequence,
-    QPainter, QPainterPath, QPainterPathStroker, QPen, QPixmap, QPolygonF,
-    QShortcut, QTransform,
+    QBrush, QColor, QCursor, QFont, QFontDatabase, QFontMetricsF, QIcon, QImage, QImageReader,
+    QKeySequence, QLinearGradient, QPainter, QPainterPath, QPainterPathStroker, QPen, QPixmap,
+    QPolygonF, QShortcut, QTextCursor, QTransform,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
@@ -44,14 +48,24 @@ from PySide6.QtWidgets import (
     QGraphicsRectItem, QGraphicsScene, QGraphicsView,
     QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStatusBar,
+    QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStatusBar, QTabWidget, QMenu,
     QStyleOptionGraphicsItem, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clean_comfyui
 import mosaic_core as core
+import mosaic_comic as comic
+import mosaic_lettering as lettering
+import mosaic_manga as manga
+from mosaic_manga_gallery import Gallery as MangaGallery
+from mosaic_word_picker import choose_word
+from mosaic_words import BY_JA, WRITINGS
+import mosaic_accents as hearts
+import mosaic_drafts as drafts
+import mosaic_ui as ui
 from mosaic_engine import MosaicEngine, pil_to_premul, qimage_to_pil
+from mosaic_mask import BlackMaskEditor, MaskFrame
 
 PAD = 100000  # 场景四周的留白，让画布可以自由平移
 TEXT_Z0 = 100   # 文字图层从这个 z 开始，默认在马赛克层（z=10）之上
@@ -64,7 +78,13 @@ APP_DIR = (
 RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
 
 APP_NAME = "打码工坊"
+WINDOW_TITLE = f"{APP_NAME} · 拟声词版"
+LEFT_PANEL_W = 236     # 左侧文件栏固定宽度
+RIGHT_PANEL_W = 316    # 右侧属性面板固定宽度
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+MOSAIC_SUBDIR = "马赛克"
+CLEAN_SUBDIR = "无信息"
+IGNORED_DIRS = {"打码", MOSAIC_SUBDIR, CLEAN_SUBDIR}
 SETTINGS_PATH = APP_DIR / "mosaic_studio_settings.json"
 
 
@@ -73,28 +93,33 @@ def _nat_key(name: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
 
 
-def _scan_folder_images(folder: Path) -> list[Path]:
-    """用 os.scandir 快速扫描文件夹内支持的图片（剪枝跳过「打码」与隐藏目录），按自然顺序排序。"""
-    out: list[Path] = []
+def _walk_images(folder: Path, stopped=None):
+    """扫描和计数共用同一套目录过滤规则，后台计数无需构造和排序路径列表。"""
     stack = [str(folder)]
     while stack:
         cur = stack.pop()
         try:
             with os.scandir(cur) as it:
                 for entry in it:
+                    if stopped is not None and stopped.is_set():
+                        return
                     name = entry.name
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            if name != "打码" and not name.startswith("."):
+                            if name not in IGNORED_DIRS and not name.startswith("."):
                                 stack.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
                             dot = name.rfind(".")
                             if dot != -1 and name[dot:].lower() in IMAGE_EXTS:
-                                out.append(Path(entry.path))
+                                yield entry.path
                     except OSError:
                         continue
         except OSError:
             continue
+
+
+def _scan_folder_images(folder: Path) -> list[Path]:
+    out = [Path(name) for name in _walk_images(folder)]
     out.sort(key=lambda p: [_nat_key(part) for part in p.relative_to(folder).parts])
     return out
 
@@ -112,13 +137,34 @@ def _folder_has_direct_images(folder: Path) -> bool:
     return False
 
 
+def _folder_counts(active: Path, stopped: Event):
+    parent = active.parent if _folder_has_direct_images(active) else active
+    rows = []
+    try:
+        with os.scandir(parent) as entries:
+            folders = [Path(e.path) for e in entries if not e.name.startswith(".")
+                       and e.name not in IGNORED_DIRS and e.is_dir(follow_symlinks=False)]
+    except OSError:
+        folders = []
+    if parent != active and active not in folders:
+        folders.append(active)
+    for folder in sorted(folders, key=lambda p: _nat_key(p.name)):
+        if stopped.is_set():
+            return parent, []
+        total = sum(1 for _ in _walk_images(folder, stopped))
+        if total or folder == active:
+            rows.append((folder, total, folder.name))
+    if parent == active:
+        rows.insert(0, (active, sum(count for _, count, _ in rows), f"全部（{active.name}）"))
+    return parent, rows
+
+
 def _image_has_transparency(img: Image.Image) -> bool:
     """快速判断图片是否存在真正的半透明像素（无透明则按 3 通道 RGB 存 PNG，速度更快）。"""
     if img.mode not in ("RGBA", "LA", "PA"):
-        return False
+        return "transparency" in img.info
     try:
-        ext = img.getextrema()
-        return ext[-1][0] < 255
+        return img.getchannel("A").getextrema()[0] < 255
     except Exception:
         return True
 
@@ -142,9 +188,40 @@ def _qimage_to_png_bytes(qimg: QImage, has_alpha: bool = False) -> bytes:
 
 def _open_image_oriented(path: Path) -> Image.Image:
     """打开图片并按 EXIF 方向标记自动转正（与缩略图方向保持一致）。"""
-    img = Image.open(path)
-    img.load()
-    return ImageOps.exif_transpose(img)
+    with Image.open(path) as img:
+        return ImageOps.exif_transpose(img)
+
+
+def _read_thumbnail(path: Path) -> QImage:
+    """工作线程只做解码，QPixmap 与文件列表留给界面线程。"""
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if size.isValid():
+        size.scale(QSize(54, 54), Qt.KeepAspectRatio)
+        reader.setScaledSize(size)
+    return reader.read()
+
+
+def _export_names(files: list[Path], output_root: Path | None) -> dict[Path, str]:
+    """按整组文件确定名称，单张与分批导出时保持一致，避开原本带序号的文件。"""
+    reserved = {(output_root or p.parent, p.stem.casefold()) for p in files}
+    used = set()
+    counters = {}
+    names = {}
+    for p in files:
+        folder = output_root or p.parent
+        stem = p.stem
+        key = (folder, stem.casefold())
+        if key in used:
+            n = counters.get(key, 2)
+            while (folder, f"{stem} ({n})".casefold()) in reserved:
+                n += 1
+            counters[key] = n + 1
+            stem = f"{stem} ({n})"
+        used.add(key)
+        names[p] = stem
+    return names
 
 
 def _has_exif_orientation(path: Path) -> bool:
@@ -160,6 +237,8 @@ def _has_exif_orientation(path: Path) -> bool:
 HANDLE_R = 7.6        # 缩放柄半径
 ROT_OFF = 28.0        # 旋转柄离框顶的距离
 HANDLE_MIN_SCALE = 0.18  # 低于该缩放时不再放大手柄，避免超出 boundingRect
+TEXT_SCALE_MIN = 0.1   # 拉宽/拉长最小比例（10%）
+TEXT_SCALE_MAX = 10.0  # 拉宽/拉长最大比例（1000%）
 FONT_CHOICES = [
     ("黑体（漫画常用）", "SimHei"),
     ("微软雅黑", "Microsoft YaHei"),
@@ -168,6 +247,47 @@ FONT_CHOICES = [
     ("楷体", "KaiTi"),
     ("等线", "DengXian"),
 ]
+
+# 内置开源手写 / 卡通中文字体（放在程序目录 fonts/ 下，SIL OFL 1.1 许可，许可文本见 fonts/OFL-*.txt）
+# (快捷按钮简称, 字体家族名, 字体文件名)
+BUNDLED_FONT_SPECS = [
+    ("手写", "Xiaolai", "Xiaolai-Regular.ttf"),             # 小赖字体：日系漫画手写圆体
+    ("悠哉", "Yozai", "Yozai-Regular.ttf"),                 # 悠哉字体：细笔手写
+    ("快乐", "ZCOOL KuaiLe", "ZCOOLKuaiLe-Regular.ttf"),    # 站酷快乐体：粗圆卡通
+]
+BUNDLED_FONTS: list[tuple[str, str]] = []   # 实际加载成功的 [(简称, 家族名), ...]
+_bundled_fonts_loaded = False
+
+
+def load_bundled_fonts(force: bool = False) -> list[tuple[str, str]]:
+    """把 fonts/ 目录里的内置字体注册进 Qt（需在 QApplication 创建之后调用，幂等）。
+    除内置三款外，用户自己丢进 fonts/ 目录的 ttf/otf/ttc 也会一并注册，可直接在字体下拉里选。"""
+    global BUNDLED_FONTS, _bundled_fonts_loaded
+    if _bundled_fonts_loaded and not force:
+        return BUNDLED_FONTS
+    _bundled_fonts_loaded = True
+    seen_paths: set[str] = set()
+    available: set[str] = set()
+    for d in (APP_DIR / "fonts", RES_DIR / "fonts"):
+        try:
+            files = sorted(d.iterdir()) if d.is_dir() else []
+        except OSError:
+            files = []
+        for p in files:
+            if p.suffix.lower() not in (".ttf", ".otf", ".ttc"):
+                continue
+            key = str(p.resolve()).lower()
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            try:
+                fid = QFontDatabase.addApplicationFont(str(p))
+            except Exception:
+                fid = -1
+            if fid >= 0:
+                available.update(QFontDatabase.applicationFontFamilies(fid))
+    BUNDLED_FONTS = [(short, fam) for short, fam, _fn in BUNDLED_FONT_SPECS if fam in available]
+    return BUNDLED_FONTS
 
 # --------------------------------------------------------------------- 主题
 
@@ -228,7 +348,7 @@ QPushButton#compact { padding: 3px 10px; min-width: 0px; }
 QCheckBox { spacing: 7px; color: #b9c1cb; }
 QCheckBox::indicator { width: 14px; height: 14px; border-radius: 4px;
                        border: 1px solid #4a5462; background: #262c34; }
-QCheckBox::indicator:checked { background: #2f6feb; border-color: #2f6feb; }
+QCheckBox::indicator:checked { background: #2f6feb; border-color: #2f6feb; image: url("__CHECK__"); }
 QScrollArea { border: none; background: transparent; }
 QScrollBar:vertical { width: 9px; background: transparent; margin: 2px; }
 QScrollBar::handle:vertical { background: #3d4450; border-radius: 4px; min-height: 32px; }
@@ -365,6 +485,8 @@ class _PanelWheelGuard(QObject):
 
 BUBBLES = [
     ("无气泡", "none"),
+    ("柔影圆泡", "mist"),
+    ("白底弧尾", "speech"),
     ("椭圆对话", "dialog"),
     ("圆角方框", "round"),
     ("爆炸拟声", "boom"),
@@ -377,6 +499,33 @@ TAILS = [("左下", "bl"), ("右下", "br"), ("左上", "tl"), ("右上", "tr"),
 TEXT_COLORS = ["#FFFFFF", "#000000", "#FFD400", "#FF4D4D", "#FF8A00",
                "#4DA3FF", "#3DDC84", "#FF7BC8"]
 BUBBLE_COLORS = ["#FFFFFF", "#FFF4C8", "#FFE3EE", "#E4F1FF", "#2B2B2B"]
+
+# —— 彩色字 / 彩色爱心
+FILL_MODES = [("纯色", "solid"), ("双色渐变", "grad"), ("彩虹渐变", "rainbow"), ("逐字多色", "multi")]
+GRAD_COLORS = ["#FF7BC8", "#FFD400", "#4DA3FF", "#3DDC84", "#FF4D4D", "#B06BFF"]
+MULTI_COLORS = ["#FF4D4D", "#FF9F0A", "#FFD400", "#3DDC84", "#28D7FF", "#4DA3FF", "#B06BFF", "#FF7BC8"]
+RAINBOW_COLORS = ["#FF3B30", "#FF9500", "#FFD400", "#3DDC84", "#28D7FF", "#4DA3FF", "#B06BFF"]
+
+HEART_STYLES = [("彩色立体", "emoji"), ("单色实心", "flat"), ("空心描边", "outline"),
+                ("跟随字色", "follow"), ("手绘 ♥ ♡", "sketch")]
+HEART_COLORS = ["#FF2D55", "#FF6B9D", "#FF8A00", "#FFD400", "#B06BFF", "#4DA3FF", "#3DDC84"]
+# 这些符号不交给字体画（字体/emoji 只能出单色），统一改画矢量彩色爱心
+HEART_CHARS = set("♥♡❤💕💗💖💓💞💘💝💟❣💔🧡💛💚💙💜🖤🤍🩷🩵🩶")
+
+
+def heart_path(cx: float, cy: float, size: float) -> QPainterPath:
+    """标准矢量心形：中心 (cx, cy)，宽高约 size（不依赖任何字体/emoji 字形）。"""
+    t = max(1.0, float(size)) * 0.5
+    p = QPainterPath()
+    p.moveTo(cx, cy + 0.92 * t)
+    p.cubicTo(cx - 0.28 * t, cy + 0.66 * t, cx - 0.98 * t, cy + 0.16 * t, cx - 0.98 * t, cy - 0.30 * t)
+    p.cubicTo(cx - 0.98 * t, cy - 0.76 * t, cx - 0.60 * t, cy - 1.00 * t, cx - 0.31 * t, cy - 0.86 * t)
+    p.cubicTo(cx - 0.14 * t, cy - 0.78 * t, cx - 0.04 * t, cy - 0.62 * t, cx, cy - 0.42 * t)
+    p.cubicTo(cx + 0.04 * t, cy - 0.62 * t, cx + 0.14 * t, cy - 0.78 * t, cx + 0.31 * t, cy - 0.86 * t)
+    p.cubicTo(cx + 0.60 * t, cy - 1.00 * t, cx + 0.98 * t, cy - 0.76 * t, cx + 0.98 * t, cy - 0.30 * t)
+    p.cubicTo(cx + 0.98 * t, cy + 0.16 * t, cx + 0.28 * t, cy + 0.66 * t, cx, cy + 0.92 * t)
+    p.closeSubpath()
+    return p
 
 
 def bubble_path(rect: QRectF, kind: str, tail: str = "bl") -> QPainterPath:
@@ -444,7 +593,12 @@ class StrokeTextItem(QGraphicsItem):
                  stroke_color="#000000", stroke_w=3, bold=True, chars=10,
                  vertical=False, bubble="none", bubble_fill="#FFFFFF",
                  bubble_stroke="#000000", bubble_w=4.0, bubble_pad=26.0,
-                 tail="bl"):
+                 tail="bl", fill_mode="solid", color2="#FF7BC8",
+                 heart_end=False, heart_color="#FF2D55", heart_style="emoji",
+                 heart_size=100, scale_x=1.0, scale_y=1.0,
+                 fit_box=False, box_w=0.0, box_h=0.0, hand=False, accents=False,
+                 tilt=13, spacing=100, brush_ink=False, accent_edits=hearts.DEFAULT,
+                 manga_style="", manga_amount=100, manga_marks=True, manga_palette="original"):
         super().__init__()
         self.text = text
         self.family = family
@@ -461,6 +615,47 @@ class StrokeTextItem(QGraphicsItem):
         self.bubble_w = bubble_w
         self.bubble_pad = bubble_pad
         self.tail = tail
+        self.fill_mode = fill_mode          # 文字填充：solid / grad / rainbow / multi
+        self.color2 = color2                # 双色渐变的第二色
+        self.heart_end = heart_end          # 文字末尾自动带一个彩色爱心
+        self.heart_color = heart_color
+        self.heart_style = heart_style      # emoji / flat / outline / follow
+        self.heart_size = heart_size        # 爱心相对字号百分比（100 = 与字号同大）
+        self.hand = bool(hand)
+        self.accents = bool(accents)
+        self.brush_ink = bool(brush_ink)
+        self.manga_style = manga_style
+        self.manga_amount = manga_amount
+        self.manga_marks = manga_marks
+        self.manga_palette = manga_palette
+        self._manga_marks = []
+        self.accent_edits = hearts.decode(accent_edits)
+        self.accent_index = None
+        self._accent_paths = []
+        self.tilt = tilt
+        self.spacing = spacing
+        # 拉宽 / 拉长：横向、纵向独立缩放倍率（1.0 = 原比例，不等比）
+        try:
+            self.scale_x = max(TEXT_SCALE_MIN, min(TEXT_SCALE_MAX, float(scale_x)))
+        except (TypeError, ValueError):
+            self.scale_x = 1.0
+        try:
+            self.scale_y = max(TEXT_SCALE_MIN, min(TEXT_SCALE_MAX, float(scale_y)))
+        except (TypeError, ValueError):
+            self.scale_y = 1.0
+        # 拖框重排（自动换行）：勾选后方框是可拉伸的排版区域，拖手柄只重排换行/换列，
+        # 字号始终等于 size（不自动缩放、不变形）；box_w/box_h 为方框场景尺寸
+        self.fit_box = bool(fit_box)
+        try:
+            self.box_w = max(0.0, float(box_w or 0.0))
+        except (TypeError, ValueError):
+            self.box_w = 0.0
+        try:
+            self.box_h = max(0.0, float(box_h or 0.0))
+        except (TypeError, ValueError):
+            self.box_h = 0.0
+        self._box_placeholder = False      # 空文字时方框只是占位，第一段文字进来后自动换成自然大小
+        self._fit_per = 0                  # 「拖框重排」当前自动选出的每行/每列字数（关闭时写回 chars，画面不跳）
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
@@ -469,6 +664,8 @@ class StrokeTextItem(QGraphicsItem):
         # 拖动时直接贴缓存位图，不必每帧重新描边、填充路径
         self.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
         self._text_path = QPainterPath()
+        self._char_paths: list[QPainterPath] = []          # 每个字符独立路径（逐字多色用）
+        self._heart_paths: list[tuple[QPainterPath, str]] = []  # (心形路径, 原符号)
         self._bubble = QPainterPath()
         self._rect = QRectF()
         self._init_geom = False
@@ -478,6 +675,17 @@ class StrokeTextItem(QGraphicsItem):
         self._center0 = QPointF()
         self._d0 = 1.0
         self._size0 = 1.0
+        self._sx0 = 1.0
+        self._sy0 = 1.0
+        self._ax0 = 0.0
+        self._ay0 = 0.0
+        self._box_w0 = 0.0
+        self._box_h0 = 0.0
+        self._anchor_scene = QPointF()
+        self._rect0 = QRectF()
+        self._body0 = QRectF()
+        self._dx0 = 0.0
+        self._dy0 = 0.0
         self._sw0 = 0.0
         self._bp0 = 0.0
         self._bw0 = 0.0
@@ -488,20 +696,46 @@ class StrokeTextItem(QGraphicsItem):
 
     # ------------------------------------------------------------ 布局
 
-    def _split_columns(self, per: int) -> list[str]:
-        cols, buf = [], ""
+    def _layout_tokens(self) -> list[tuple[str, str]]:
+        """把文字拆成排版单元 ('char'|'heart'|'nl', 字符)。
+        爱心符号 ♥♡❤💕… 不交给字体绘制（只能出单色），改画矢量彩色爱心；
+        勾了「末尾❤」时末尾自动补一个爱心（文字已以爱心结尾则不重复）。"""
+        tokens: list[tuple[str, str]] = []
         for ch in self.text:
-            if ch == "\n":
-                cols.append(buf)
-                buf = ""
+            if ch in ("\ufe0f", "\ufe0e"):
                 continue
-            buf += ch
+            if ch == "\n":
+                tokens.append(("nl", ch))
+            elif ch in HEART_CHARS:
+                tokens.append(("heart", ch))
+            else:
+                tokens.append(("char", ch))
+        if self.heart_end:
+            last = None
+            for tok in reversed(tokens):
+                if tok[0] == "nl" or (tok[0] == "char" and not tok[1].strip()):
+                    continue
+                last = tok
+                break
+            if last is None or last[0] != "heart":
+                tokens.append(("heart", "❤"))
+        return tokens
+
+    @staticmethod
+    def _split_columns_tokens(tokens, per: int) -> list[list[tuple[str, str]]]:
+        cols, buf = [], []
+        for tok in tokens:
+            if tok[0] == "nl":
+                cols.append(buf)
+                buf = []
+                continue
+            buf.append(tok)
             if len(buf) >= per:
                 cols.append(buf)
-                buf = ""
+                buf = []
         if buf:
             cols.append(buf)
-        return cols or [""]
+        return cols or [[]]
 
     def _recalc(self):
         self.prepareGeometryChange()
@@ -510,85 +744,485 @@ class StrokeTextItem(QGraphicsItem):
         font.setBold(self.bold)
         fm = QFontMetricsF(font)
         char_w = fm.horizontalAdvance("国") or float(self.size)
-        path = QPainterPath()
+        tokens = self._layout_tokens()
+        try:
+            ratio = max(0.3, min(2.5, float(self.heart_size) / 100.0))
+        except (TypeError, ValueError):
+            ratio = 1.0
+        heart_d = float(self.size) * ratio          # 爱心外接框边长
+        pen_style = self.hand and self.brush_ink
+        styled = self.manga_style in manga.LOOKS
+        count = sum(1 for k, ch in tokens if k == "char" and ch.strip()) if styled else 0
+        col_step = char_w * 1.20
+        row_step = (self.size * .97 if self.hand else fm.height() * 1.04) * self.spacing / 100
+        line_h = (self.size * 1.39 if self.bubble in comic.DIALOGS else fm.lineSpacing()) * self.spacing / 100
+        head_punct = "，。、；：？！）】》」』’”"
+        if styled:
+            head_punct += manga.SMALL_KANA + "ー…"
 
-        if self.vertical:
-            # 竖排：每列 chars 个字，列从右往左
-            cols = self._split_columns(max(1, int(self.chars)))
-            col_step = char_w * 1.20
-            row_step = fm.height() * 1.04
-            for ci, col in enumerate(cols):
-                x = -ci * col_step
-                for ri, ch in enumerate(col):
-                    if ch.strip() == "":
+        def advance(ch):
+            return fm.horizontalAdvance(ch) * (.82 if styled and ch in manga.SMALL_KANA else 1.)
+
+        def build_layout(per: int):
+            """按「每行/每列最多 per 个字」（自然字号）排一次版。
+            返回 (path, char_paths, heart_paths, heart_b, nb)。"""
+            path = QPainterPath()
+            char_paths: list[QPainterPath] = []
+            heart_paths: list[tuple[QPainterPath, str]] = []
+            heart_b = QRectF()
+            centered = self.bubble in comic.DIALOGS and not self.vertical
+            char_rows, heart_rows = [], []
+
+            def add_heart(cx: float, cy: float, ch: str):
+                nonlocal heart_b
+                hp = (comic.sketch_heart(cx, cy, heart_d, heart_d)
+                      if self.heart_style == "sketch" else heart_path(cx, cy, heart_d))
+                heart_paths.append((hp, ch))
+                r = hp.boundingRect()
+                heart_b = r if heart_b.isNull() else heart_b.united(r)
+
+            per = max(1, int(per))
+            if self.vertical:
+                # 竖排：每列最多 per 个字（爱心也占一格），列从右往左
+                cols = self._split_columns_tokens(tokens, per)
+                for ci, col in enumerate(cols):
+                    x = -ci * col_step
+                    compact = 0.
+                    for ri, (kind, ch) in enumerate(col):
+                        top = ri * row_step - compact
+                        if styled and ch in manga.SMALL_KANA:
+                            compact += .18 * row_step
+                        if kind == "heart":
+                            add_heart(x + char_w * 0.5, top + fm.height() * 0.5, ch)
+                            continue
+                        if ch.strip() == "":
+                            continue
+                        if pen_style:
+                            center = QPointF(x + char_w * .5, top + self.size * .5)
+                            cp = lettering.glyph(font, ch, self.size, len(char_paths), self.tilt, True, center, styled)
+                        else:
+                            cp = QPainterPath()
+                            cp.addText(x, fm.ascent() + top, font, ch)
+                            if self.hand:
+                                ink = cp.boundingRect().center()
+                                cp.translate(x + char_w * .5 - ink.x(), top + self.size * .5 - ink.y())
+                                cp = comic.hand_glyph(cp, self.size, ri, self.tilt)
+                        if styled:
+                            cp = manga.shape(cp, ch, len(char_paths), count, self)
+                        path.addPath(cp)
+                        char_paths.append(cp)
+            else:
+                max_w = max(char_w, char_w * per)
+                x, li, has_any = 0.0, 0, False
+                for kind, ch in tokens:
+                    if kind == "nl":
+                        li += 1
+                        x, has_any = 0.0, False
                         continue
-                    path.addText(x, fm.ascent() + ri * row_step, font, ch)
-        else:
-            max_w = max(char_w, char_w * max(1, int(self.chars)))
-            head_punct = "，。、；：？！）】》」』’”"
-            lines, cur = [], ""
-            for ch in self.text:
-                if ch == "\n":
-                    lines.append(cur)
-                    cur = ""
-                    continue
-                if cur and fm.horizontalAdvance(cur + ch) > max_w:
-                    if ch in head_punct:
-                        cur += ch          # 标点不落行首，跟着上一行
-                    else:
-                        lines.append(cur)
-                        cur = ch
-                else:
-                    cur += ch
-            lines.append(cur)
-            line_h = fm.lineSpacing()
-            for i, line in enumerate(lines):
-                if line:
-                    path.addText(0.0, fm.ascent() + i * line_h, font, line)
+                    if kind == "heart":
+                        adv = heart_d * 1.04
+                        if has_any and x + adv > max_w + char_w * 0.25:
+                            li += 1
+                            x, has_any = 0.0, False
+                        add_heart(x + adv * 0.5, li * line_h + fm.height() * 0.52, ch)
+                        heart_rows.append(li)
+                        x += adv
+                        has_any = True
+                        continue
+                    adv = advance(ch)
+                    if ch.strip() and has_any and x + adv > max_w and ch not in head_punct:
+                        li += 1
+                        x, has_any = 0.0, False
+                    if ch.strip():
+                        if pen_style:
+                            base = QPointF(x, fm.ascent() + li * line_h)
+                            cp = lettering.glyph(font, ch, self.size, len(char_paths), self.tilt, False, base, styled)
+                        else:
+                            cp = QPainterPath()
+                            cp.addText(x, fm.ascent() + li * line_h, font, ch)
+                            if self.hand:
+                                cp = comic.hand_glyph(cp, self.size, len(char_paths), self.tilt)
+                        if styled:
+                            cp = manga.shape(cp, ch, len(char_paths), count, self)
+                        char_rows.append(li)
+                        path.addPath(cp)
+                        char_paths.append(cp)
+                        has_any = True
+                    x += adv
+            if centered:
+                # 按实际墨迹宽度逐行居中，显式换行与自动折行使用同一套布局。
+                rows = {}
+                for row, cp in zip(char_rows + heart_rows, char_paths + [hp for hp, _ in heart_paths]):
+                    rows[row] = rows.get(row, QRectF()).united(cp.boundingRect())
+                path = QPainterPath()
+                for row, cp in zip(char_rows, char_paths):
+                    cp.translate(-rows[row].center().x(), 0)
+                    path.addPath(cp)
+                heart_b = QRectF()
+                for row, (hp, _) in zip(heart_rows, heart_paths):
+                    hp.translate(-rows[row].center().x(), 0)
+                    heart_b = heart_b.united(hp.boundingRect())
+            if pen_style:
+                path.setFillRule(Qt.WindingFill)
+            nb = path.boundingRect()
+            if self.accents and not nb.isEmpty():
+                dot = None
+                if pen_style and self.vertical and char_paths:
+                    last = self.text.rstrip()[-1:]
+                    dot = lettering.dot_center(last, char_paths[-1])
+                clearance = manga.heart_clearance(self) if styled else 0.
+                for hp in comic.accents(nb, heart_d, path if pen_style else None, dot, self.vertical, clearance):
+                    heart_paths.append((hp, "accent"))
+                    heart_b = heart_b.united(hp.boundingRect())
+            if not heart_b.isNull():
+                nb = heart_b if (nb.width() <= 0 or nb.height() <= 0) else nb.united(heart_b)
+            if nb.width() <= 0 or nb.height() <= 0:
+                nb = QRectF(0, 0, max(char_w, 8), fm.height())
+            return path, char_paths, heart_paths, heart_b, nb
 
-        self._text_path = path
-        b = path.boundingRect()
-        if b.width() <= 0 or b.height() <= 0:
-            b = QRectF(0, 0, max(char_w, 8), fm.height())
-
-        if self.bubble != "none":
+        def make_bubble(base: QRectF) -> QPainterPath:
+            if self.bubble == "none":
+                return QPainterPath()
+            if self.bubble in comic.DIALOGS:
+                return comic.dialog_shape(base, self.size, self.bubble, self.tail)
             factor = 1.0
             if self.bubble == "boom":
                 factor = 1.55
             elif self.bubble == "cloud":
                 factor = 1.34
             pad = max(self.size * 0.45, float(self.bubble_pad)) * factor
-            self._bubble = bubble_path(b.adjusted(-pad, -pad, pad, pad),
-                                       self.bubble, self.tail)
-            bb = self._bubble.boundingRect()
-        else:
-            self._bubble = QPainterPath()
-            bb = b
+            return bubble_path(base.adjusted(-pad, -pad, pad, pad), self.bubble, self.tail)
 
-        outer = max(float(self.stroke_w), 0.0) + max(float(self.bubble_w), 0.0) + 3.0
-        self._rect = bb.united(b).adjusted(-outer, -outer, outer, outer)
+        # 描边/气泡描边的视觉外延（笔画向外延伸的部分）
+        sw = max(float(self.stroke_w), 0.0) + max(float(self.bubble_w), 0.0)
+        sx = max(TEXT_SCALE_MIN, min(TEXT_SCALE_MAX, float(self.scale_x)))
+        sy = max(TEXT_SCALE_MIN, min(TEXT_SCALE_MAX, float(self.scale_y)))
+        bubble = QPainterPath()
+
+        if self.fit_box:
+            # —— 拖框重排（自动换行）：方框就是「排版区域」，字号永远保持面板设定的 self.size，
+            #    绝不自动放大/缩小或拉伸字形。框的宽/高只决定每行/每列最多几个字：
+            #    横排看框宽、竖排看框高。框拉宽（横排）/拉高（竖排）时，原本折到下一行/列的字
+            #    自动流回上一行/列；文字在框内居中，方框恒以本地原点 (0,0) 为中心，位置不漂。
+            tok_advs = []
+            for kind, ch in tokens:
+                if kind == "nl":
+                    tok_advs.append((kind, ch, 0.0))
+                elif kind == "heart":
+                    tok_advs.append((kind, ch, heart_d * 1.04))
+                else:
+                    tok_advs.append((kind, ch, advance(ch)))
+
+            def sim_extent(per_: int) -> tuple[float, float]:
+                """粗估每行/每列最多 per_ 个字时的自然排版宽高（纯计算，用来快速估 per）。
+                末尾多余的换行不算行/列（与真实排版以字形包围盒为准一致），中间空行/空列仍占位。"""
+                per_ = max(1, int(per_))
+                if self.vertical:
+                    ncols, cur, maxrows, last = 0, 0, 0, -1
+                    for kind, _ch, _adv in tok_advs:
+                        if kind == "nl":
+                            if cur:
+                                maxrows = max(maxrows, cur)
+                                last = max(last, ncols)
+                            ncols += 1
+                            cur = 0
+                            continue
+                        cur += 1
+                        if cur >= per_:
+                            last = max(last, ncols)
+                            maxrows = max(maxrows, cur)
+                            ncols += 1
+                            cur = 0
+                    if cur:
+                        last = max(last, ncols)
+                        maxrows = max(maxrows, cur)
+                    cols_n, rows_n = max(1, last + 1), max(1, maxrows)
+                    return (cols_n - 1) * col_step + char_w, rows_n * row_step
+                max_w = max(char_w, char_w * per_)
+                x, li, has_any, max_x, last_li = 0.0, 0, False, 0.0, -1
+                for kind, ch, adv in tok_advs:
+                    if kind == "nl":
+                        li += 1
+                        x, has_any = 0.0, False
+                        continue
+                    last_li = li
+                    if kind == "heart":
+                        if has_any and x + adv > max_w + char_w * 0.25:
+                            li += 1
+                            x, has_any = 0.0, False
+                            last_li = li
+                        x += adv
+                        has_any = True
+                    else:
+                        if ch.strip() and has_any and x + adv > max_w and ch not in head_punct:
+                            li += 1
+                            x, has_any = 0.0, False
+                            last_li = li
+                        x += adv
+                        if ch.strip():
+                            has_any = True
+                    if x > max_x:
+                        max_x = x
+                return max(max_x, char_w * 0.5), max(0, last_li) * line_h + fm.height()
+
+            def layout_geom(per_: int):
+                """按每行/每列最多 per_ 个字真实排版（用面板字号，不缩放），返回
+                (path, char_paths, heart_paths, heart_b, nb, bubble, bub_b, body, vis)。"""
+                p_, cps_, hps_, hb_, bn_ = build_layout(per_)
+                bub_ = make_bubble(bn_)
+                bub_b_ = bub_.boundingRect() if not bub_.isEmpty() else QRectF()
+                body_ = bn_.united(bub_b_) if not bub_b_.isNull() else bn_
+                sw_ = max(float(self.stroke_w), 0.0)
+                bw_ = max(float(self.bubble_w), 0.0) if not bub_.isEmpty() else 0.0
+                vis_ = bn_.adjusted(-sw_, -sw_, sw_, sw_)      # 含描边外延的视觉范围
+                if not bub_b_.isNull():
+                    vis_ = vis_.united(bub_b_.adjusted(-bw_, -bw_, bw_, bw_))
+                return p_, cps_, hps_, hb_, bn_, bub_, bub_b_, body_, vis_
+
+            def choose_per(bw: float, bh: float):
+                """字号固定不变，按框的排版方向挑「能装进框里」的最大每行/每列字数：
+                横排看框宽（一行能排几个字）、竖排看框高（一列能排几个字）。
+                框拉宽 / 拉高后 per 变大 → 原本折到下一行/列的字自动流回上一行/列。"""
+                n_vis = sum(1 for k, _c, _a in tok_advs if k != "nl")
+                if n_vis <= 0:
+                    return None, layout_geom(max(1, int(self.chars)))
+                if self.bubble in comic.DIALOGS and not self.vertical:
+                    per_ = comic.dialog_line_capacity(bw, self.size, char_w, self.bubble)
+                    return per_, layout_geom(per_)
+                stroke_px = max(float(self.stroke_w), 0.0)
+                if self.bubble == "none":
+                    pad_nat, outer = 0.0, 2.0 * stroke_px
+                else:
+                    factor = 1.55 if self.bubble == "boom" else 1.34 if self.bubble == "cloud" else 1.0
+                    pad_nat = max(self.size * 0.45, float(self.bubble_pad)) * factor
+                    outer = 2.0 * max(stroke_px, float(self.bubble_w))
+                # 方框尺寸本身已按「视觉外框（含描边/气泡外延）」定义，直接拿视觉宽高与框比较
+                size_limit = max(1.0, bh if self.vertical else bw)
+
+                def sim_fit(p_: int) -> bool:
+                    W_, H_ = sim_extent(p_)
+                    return (H_ if self.vertical else W_) + 2.0 * pad_nat + outer <= size_limit + 0.01
+
+                def real_fit(p_: int):
+                    g_ = layout_geom(p_)
+                    vis_ = g_[8]
+                    if (vis_.height() if self.vertical else vis_.width()) <= size_limit + 0.01:
+                        return g_
+                    return None
+
+                # 1) 粗估：二分找满足条件的最大 per（纯计算，不建 QPainterPath，很快）
+                est_p = 1
+                if sim_fit(1):
+                    lo, hi = 1, n_vis
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        if sim_fit(mid):
+                            est_p = mid
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
+
+                # 2) 用真实排版核对（粗估只是起点，最多上下探 4 步，偏差过大时真实二分兜底）
+                def real_search(start: int):
+                    g0 = real_fit(start)
+                    if g0 is not None:
+                        bp_, bg_ = start, g0
+                        p_, up_ = start + 1, 0
+                        while p_ <= n_vis and up_ < 4:
+                            g2 = real_fit(p_)
+                            if g2 is None:
+                                return bp_, bg_
+                            bp_, bg_ = p_, g2
+                            p_ += 1
+                            up_ += 1
+                        if p_ > n_vis:
+                            return bp_, bg_
+                        lo_, hi_ = p_, n_vis
+                        while lo_ <= hi_:
+                            mid = (lo_ + hi_) // 2
+                            g2 = real_fit(mid)
+                            if g2 is not None:
+                                bp_, bg_ = mid, g2
+                                lo_ = mid + 1
+                            else:
+                                hi_ = mid - 1
+                        return bp_, bg_
+                    p_, dn_ = start - 1, 0
+                    while p_ >= 1 and dn_ < 4:
+                        g2 = real_fit(p_)
+                        if g2 is not None:
+                            return p_, g2
+                        p_ -= 1
+                        dn_ += 1
+                    if p_ < 1:
+                        return 1, layout_geom(1)
+                    bp_, bg_ = 1, layout_geom(1)
+                    lo_, hi_ = 1, p_
+                    while lo_ <= hi_:
+                        mid = (lo_ + hi_) // 2
+                        g2 = real_fit(mid)
+                        if g2 is not None:
+                            bp_, bg_ = mid, g2
+                            lo_ = mid + 1
+                        else:
+                            hi_ = mid - 1
+                    return bp_, bg_
+
+                return real_search(max(1, est_p))
+
+            has_content = bool(str(self.text).strip()) or bool(self.heart_end)
+            fresh = (self.box_w <= 0.01 or self.box_h <= 0.01) or (self._box_placeholder and has_content)
+            if fresh:
+                # 刚勾选 / 空文字首次输入 / 还原：按当前每行字数自然排版定框（字号不变，不重排）
+                per = max(1, int(self.chars))
+                geo = layout_geom(per)
+            else:
+                per, geo = choose_per(float(self.box_w), float(self.box_h))
+                if per is None or geo is None:
+                    per = max(1, int(self.chars))
+                    geo = layout_geom(per)
+            self._fit_per = max(1, int(per))
+            path, char_paths, heart_paths, heart_b, b_nat, bubble, bub_b, body_nat, vr = geo
+            if fresh:
+                self.box_w = max(6.0, min(20000.0, vr.width()))
+                self.box_h = max(6.0, min(20000.0, vr.height()))
+                self._box_placeholder = not has_content
+            box_w, box_h = float(self.box_w), float(self.box_h)
+            # 只做平移：把视觉外框中心对齐到本地原点（方框中心）；绝不做缩放，字号 = 面板字号
+            dx, dy = -vr.center().x(), -vr.center().y()
+            tr = QTransform()
+            tr.translate(dx, dy)
+            path = tr.map(path)
+            char_paths = [tr.map(cp) for cp in char_paths]
+            heart_paths = [(tr.map(hp), ch) for hp, ch in heart_paths]
+            bubble = tr.map(bubble)
+            if not heart_b.isNull():
+                heart_b = tr.mapRect(heart_b)
+            b = tr.mapRect(b_nat)
+            self.scale_x, self.scale_y = 1.0, 1.0     # 方框模式不缩放字形：字号 = 面板字号
+            bb = bubble.boundingRect() if not bubble.isEmpty() else b
+            body = bb.united(b)
+            rect = QRectF(-box_w * 0.5, -box_h * 0.5, box_w, box_h)
+        else:
+            # —— 拉宽 / 拉长：围绕内容中心对字形、爱心做横向/纵向独立缩放
+            #    描边宽度不跟着变粗变细，保持整圈粗细均匀；外框 _rect 自动按拉伸后的路径计算
+            path, char_paths, heart_paths, heart_b, _nb = build_layout(max(1, int(self.chars)))
+
+            def natural_bounds() -> QRectF:
+                nb = path.boundingRect()
+                if not heart_b.isNull():
+                    nb = heart_b if (nb.width() <= 0 or nb.height() <= 0) else nb.united(heart_b)
+                if nb.width() <= 0 or nb.height() <= 0:
+                    nb = QRectF(0, 0, max(char_w, 8), fm.height())
+                return nb
+
+            if abs(sx - 1.0) > 1e-4 or abs(sy - 1.0) > 1e-4:
+                base_b = natural_bounds()
+                if base_b.width() > 0 and base_b.height() > 0:
+                    c0 = base_b.center()
+                    tr = QTransform()
+                    tr.translate(c0.x(), c0.y())
+                    tr.scale(sx, sy)
+                    tr.translate(-c0.x(), -c0.y())
+                    path = tr.map(path)
+                    char_paths = [tr.map(cp) for cp in char_paths]
+                    heart_paths = [(tr.map(hp), ch) for hp, ch in heart_paths]
+                    if not heart_b.isNull():
+                        heart_b = tr.mapRect(heart_b)
+            b = natural_bounds()
+            bubble = make_bubble(b)
+            bb = bubble.boundingRect() if not bubble.isEmpty() else b
+            body = bb.united(b)
+            outer = sw + 3.0
+            rect = body.adjusted(-outer, -outer, outer, outer)
+
+        self._text_path = path
+        self._char_paths = char_paths
+        self._manga_marks = manga.ornaments(self) if styled else []
+        if styled and not path.isEmpty():
+            visual = manga.visual_bounds(self)
+            body = body.united(visual)
+            if not self.fit_box and not visual.isEmpty():
+                # 装饰可能只在字的一侧，保留原文字框的轴心，开关装饰时台词不跳。
+                dx = max(0., rect.left()-visual.left()+2, visual.right()-rect.right()+2)
+                dy = max(0., rect.top()-visual.top()+2, visual.bottom()-rect.bottom()+2)
+                rect = rect.adjusted(-dx, -dy, dx, dy)
+        # 固定文字的排版框和旋转中心。单独拖动爱心不参与重新断行和居中。
+        self._inline_hearts = [(p, ch) for p, ch in heart_paths if ch != "accent"]
+        self._accent_bases = [p for p, ch in heart_paths if ch == "accent"]
+        self._update_accents()
+        self._bubble = bubble
+        self._body = body                 # 文字+爱心的实际内容范围（不含手柄留白）
+        self._rect = rect
 
         # 旋转原点固定在框中心；改字号/改字时保持视觉中心不跑
         prev = (self.pos() + self.transformOriginPoint()) if self._init_geom else None
         self._init_geom = True
         self.setTransformOriginPoint(self._rect.center())
-        if prev is not None and self.rotation() != 0.0:
+        if prev is not None and (self.rotation() != 0.0 or self.hand or styled or self.bubble in comic.DIALOGS):
             self.setPos(prev - self._rect.center())
 
+    def _update_accents(self):
+        self._accent_paths = [hearts.adjusted(self, i, p) for i, p in enumerate(self._accent_bases)]
+        self._heart_paths = self._inline_hearts + [(p, "accent") for p in self._accent_paths]
+        if not self._accent_paths:
+            self.accent_index = None
+
+    def set_accent(self, index, value):
+        if self.accent_edits[index] == value:
+            return
+        self.prepareGeometryChange()
+        values = list(self.accent_edits)
+        values[index] = value
+        self.accent_edits = tuple(values)
+        self._update_accents()
+        self.update()
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.ItemSelectedHasChanged and not value:
+            self.accent_index = None
+        return super().itemChange(change, value)
+
+    def content_bounds(self):
+        """包含溢出的文字和移动过的爱心，不含随缩放变化的编辑手柄。"""
+        r = self._rect
+        body = getattr(self, "_body", None)
+        if self.fit_box and body is not None and not body.isEmpty():
+            r = r.united(body)
+        for i in range(len(self._accent_paths)):
+            r = r.united(hearts.box(self, i))
+        return r
+
     def boundingRect(self):
-        # 手柄画在框外，boundingRect 必须把它们包进去
+        # 手柄画在框外，boundingRect 必须把它们包进去。
         pad = self._handle_radius() + self._rot_offset() + 2.0
-        return self._rect.adjusted(-pad, -pad, pad, pad)
+        r = self.content_bounds()
+        if self.bubble == "mist":
+            pad += max(r.width(), r.height()) * .15
+        return r.adjusted(-pad, -pad, pad, pad)
 
     def shape(self):
         """命中区域：未选中就是文字框，选中后连手柄一起算进去，
         否则点时会被 scene 判成空白（把手取消了选择）。"""
         path = QPainterPath()
+        path.setFillRule(Qt.WindingFill)
+        for i, hp in enumerate(self._accent_paths):
+            if not hp.isEmpty():
+                path.addRect(hearts.box(self, i))
+                if i == self.accent_index:
+                    pad = 2 / self._hscale()
+                    path.addRect(hearts.grip(self, i).adjusted(-pad, -pad, pad, pad))
+        body = getattr(self, "_body", None)
+        overflow = body if (self.fit_box and body is not None and not body.isEmpty()) else None
         if not self.isSelected():
             path.addRect(self._rect)
+            if overflow is not None:
+                path.addRect(overflow)
             return path
         r = self._handle_radius() * 1.55
         path.addRect(self._rect.adjusted(-r, -r, r, r))
+        if overflow is not None:
+            path.addRect(overflow)
         cx = self._rect.center().x()
         ry = self._rect.top() - self._rot_offset()
         path.addRect(QRectF(cx - r, ry - r, r * 2, r * 2))
@@ -622,12 +1256,17 @@ class StrokeTextItem(QGraphicsItem):
         ]
 
     def _hit_handle(self, p: QPointF):
-        if not self.isSelected():
+        if not self.isSelected() or self.accent_index is not None:
             return None
         r = self._handle_radius() * 1.45
-        for name, pt in self._handle_points():
-            if abs(p.x() - pt.x()) <= r and abs(p.y() - pt.y()) <= r:
-                return name
+        # 小爱心在缩小的画布上可能比手柄还小，中心始终留作移动区域。
+        d = p - self._rect.center()
+        if (abs(d.x()) < min(r, self._rect.width() * .28)
+                and abs(d.y()) < min(r, self._rect.height() * .28)):
+            return None
+        name, pt = min(self._handle_points(), key=lambda pair: (p - pair[1]).manhattanLength())
+        if abs(p.x() - pt.x()) <= r and abs(p.y() - pt.y()) <= r:
+            return name
         return None
 
     def refresh_handles(self):
@@ -639,11 +1278,13 @@ class StrokeTextItem(QGraphicsItem):
         painter.setRenderHint(QPainter.Antialiasing, True)
 
         if self.bubble != "none" and not self._bubble.isEmpty():
-            if self.bubble_fill:
+            if self.bubble == "mist":
+                comic.paint_mist(painter, self._bubble, self.bubble_fill or "#FFFFFF")
+            elif self.bubble_fill:
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QBrush(QColor(self.bubble_fill)))
                 painter.drawPath(self._bubble)
-            if self.bubble_w > 0:
+            if self.bubble_w > 0 and self.bubble not in comic.DIALOGS:
                 pen = QPen(QColor(self.bubble_stroke), self.bubble_w * 2.0)
                 pen.setJoinStyle(Qt.RoundJoin)
                 pen.setCapStyle(Qt.RoundCap)
@@ -652,23 +1293,173 @@ class StrokeTextItem(QGraphicsItem):
                 painter.drawPath(self._bubble)
 
         if not self._text_path.isEmpty():
+            weight = 0
+            if self.hand:
+                weight = float(self.size) * (.046 if self.family in ("KaiTi", "楷体") else .027)
+                if self.brush_ink:
+                    weight = self.size * .026
+            fx = manga.strength(self)
+            if fx:
+                weight = manga.weight(self, weight)
+                manga.underpaint(painter, self, weight)
             if self.stroke_w > 0:
-                pen = QPen(QColor(self.stroke_color), self.stroke_w * 2.0)
+                if self.hand and self.brush_ink and not fx:
+                    rim = QColor(self.stroke_color)
+                    rim.setAlpha(62)
+                    painter.setPen(QPen(rim, self.stroke_w * 2 + weight + self.size*.036,
+                                        Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawPath(self._text_path)
+                pen = QPen(QColor(self.stroke_color), self.stroke_w * 2.0 + weight)
                 pen.setJoinStyle(Qt.RoundJoin)
                 pen.setCapStyle(Qt.RoundCap)
                 painter.setPen(pen)
                 painter.setBrush(Qt.NoBrush)
                 painter.drawPath(self._text_path)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QBrush(QColor(self.color)))
-            painter.drawPath(self._text_path)
+            if self.manga_style == "hollow" and fx:
+                painter.setBrush(Qt.NoBrush)
+                multi = self.fill_mode == "multi"
+                for i, cp in enumerate(self._char_paths if multi else [self._text_path]):
+                    ink = QBrush(QColor(MULTI_COLORS[i % len(MULTI_COLORS)])) if multi else self._text_brush()
+                    painter.setPen(QPen(ink, max(.85, self.size * .027 * fx), Qt.SolidLine,
+                                        Qt.RoundCap, Qt.RoundJoin))
+                    painter.drawPath(cp)
+            elif self.fill_mode == "multi" and self._char_paths:
+                # 逐字多色：每个字单独取色循环
+                for i, cp in enumerate(self._char_paths):
+                    ink = QColor(MULTI_COLORS[i % len(MULTI_COLORS)])
+                    if weight:
+                        painter.setPen(QPen(ink, weight, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                    painter.setBrush(ink)
+                    painter.drawPath(cp)
+            else:
+                brush = self._text_brush()
+                if weight:
+                    painter.setPen(QPen(brush, weight, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.setBrush(brush if brush is not None else QBrush(QColor(self.color)))
+                painter.drawPath(self._text_path)
+            if fx:
+                manga.overpaint(painter, self)
+                manga.paint_marks(painter, self)
+
+        for hp, ch in self._inline_hearts:
+            self._paint_heart(painter, hp, ch)
+        for i, hp in enumerate(self._accent_paths):
+            if not hp.isEmpty():
+                comic.paint_sketch_heart(painter, hp, False, self.heart_color,
+                                         self.stroke_color, hearts.border(self, i))
 
         if self.isSelected() and not getattr(self, "_no_handles", False):
+            if self.accent_index is not None:
+                hearts.paint_selection(self, painter)
+                return
             sc = self._hscale()
             painter.setPen(QPen(QColor(76, 141, 255), 1.2 / sc, Qt.DashLine))
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(self._rect)
             self._paint_handles(painter, sc)
+
+    def _text_brush(self):
+        """按 fill_mode 返回文字填充画刷（逐字多色返回 None，由调用方逐字绘制）。"""
+        mode = self.fill_mode if self.fill_mode in ("solid", "grad", "rainbow", "multi") else "solid"
+        b = self._text_path.boundingRect()
+        if mode in ("grad", "rainbow") and b.width() > 0 and b.height() > 0:
+            if self.vertical:
+                grad = QLinearGradient(b.center().x(), b.top(), b.center().x(), b.bottom())
+            else:
+                grad = QLinearGradient(b.left(), b.top(), b.right(), b.top())
+            if mode == "grad":
+                c1 = QColor(self.color)
+                c2 = QColor(self.color2)
+                if not c2.isValid():
+                    c2 = QColor("#FF7BC8")
+                grad.setColorAt(0.0, c1 if c1.isValid() else QColor("#FFFFFF"))
+                grad.setColorAt(1.0, c2)
+            else:
+                n = len(RAINBOW_COLORS) - 1
+                for i, c in enumerate(RAINBOW_COLORS):
+                    grad.setColorAt(i / n, QColor(c))
+            return QBrush(grad)
+        return QBrush(QColor(self.color)) if mode == "solid" else None
+
+    def _paint_heart(self, painter: QPainter, hp: QPainterPath, ch: str):
+        """画一个矢量爱心：彩色立体（emoji 风）/ 单色实心 / 空心描边 / 跟随字色。"""
+        if self.heart_style == "sketch":
+            comic.paint_sketch_heart(painter, hp, ch == "♡", self.heart_color,
+                                     self.stroke_color, self.stroke_w)
+            return
+        style = self.heart_style if self.heart_style in ("emoji", "flat", "outline", "follow") else "emoji"
+        if style == "follow":
+            if self.stroke_w > 0:
+                pen = QPen(QColor(self.stroke_color), self.stroke_w * 2.0)
+                pen.setJoinStyle(Qt.RoundJoin)
+                pen.setCapStyle(Qt.RoundCap)
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(hp)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(QColor(self.color)))
+            painter.drawPath(hp)
+            return
+
+        col = QColor(self.heart_color)
+        if not col.isValid():
+            col = QColor("#FF2D55")
+        r = hp.boundingRect()
+        # 用宽高的几何平均：爱心被拉宽/拉长时描边与高光仍保持协调，不会一头过粗
+        size = max(math.sqrt(max(r.width(), 1.0) * max(r.height(), 1.0)), 4.0)
+
+        if style == "outline":
+            pen = QPen(col, max(1.6, size * 0.085))
+            pen.setJoinStyle(Qt.RoundJoin)
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(hp)
+            return
+
+        if style == "flat":
+            if self.stroke_w > 0:
+                pen = QPen(QColor(self.stroke_color), self.stroke_w * 2.0)
+                pen.setJoinStyle(Qt.RoundJoin)
+                pen.setCapStyle(Qt.RoundCap)
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(hp)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(col))
+            painter.drawPath(hp)
+            return
+
+        # emoji 立体：白色外描边 + 高光→本色→暗部渐变 + 左上角高光斑
+        wpen = QPen(QColor("#FFFFFF"), max(2.0, size * 0.08))
+        wpen.setJoinStyle(Qt.RoundJoin)
+        wpen.setCapStyle(Qt.RoundCap)
+        painter.setPen(wpen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(hp)
+
+        hi = QColor("#FFFFFF") if col.lightness() > 205 else col.lighter(152)
+        lo = col.darker(128) if col.lightness() > 205 else col.darker(132)
+        if lo == col:
+            lo = col.darker(150)
+        grad = QLinearGradient(r.center().x() - r.width() * 0.22, r.top(),
+                               r.center().x() + r.width() * 0.22, r.bottom())
+        grad.setColorAt(0.0, hi)
+        grad.setColorAt(0.42, col)
+        grad.setColorAt(1.0, lo)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(grad))
+        painter.drawPath(hp)
+
+        painter.save()
+        painter.translate(r.center().x() - size * 0.21, r.center().y() - size * 0.16)
+        painter.rotate(-32)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 155))
+        painter.drawEllipse(QRectF(-size * 0.16, -size * 0.075, size * 0.32, size * 0.15))
+        painter.restore()
 
     def _paint_handles(self, painter: QPainter, sc: float):
         r = self._handle_radius()
@@ -692,10 +1483,97 @@ class StrokeTextItem(QGraphicsItem):
                 painter.setBrush(QBrush(QColor("#12161b")))
                 painter.drawRect(QRectF(pt.x() - s, pt.y() - s, s * 2, s * 2))
 
-    # ------------------------------------------------------------ 拖拽缩放 / 旋转
+    # ------------------------------------------------------------ 拖拽缩放(等比/拉伸/拖框重排) / 旋转
 
     def _scene_center(self) -> QPointF:
         return self.pos() + self.transformOriginPoint()
+
+    def _local_axis(self, p: QPointF, c: QPointF) -> tuple[float, float]:
+        """把向量 (p - c) 投影到文字自身的横轴/纵轴（旋转后拖手柄依然沿文字方向拉伸）。"""
+        vx, vy = p.x() - c.x(), p.y() - c.y()
+        th = math.radians(self.rotation())
+        ux, uy = math.cos(th), math.sin(th)
+        return vx * ux + vy * uy, -vx * uy + vy * ux
+
+    @staticmethod
+    def _anchor_point(handle: str, rect: QRectF) -> QPointF:
+        """拖某手柄时保持不动的点：对边中点（边手柄）或对角顶点（角手柄）。"""
+        cx, cy = rect.center().x(), rect.center().y()
+        return {
+            "mr": QPointF(rect.left(), cy), "ml": QPointF(rect.right(), cy),
+            "tc": QPointF(cx, rect.bottom()), "bc": QPointF(cx, rect.top()),
+            "br": rect.topLeft(), "bl": rect.topRight(),
+            "tr": rect.bottomLeft(), "tl": rect.bottomRight(),
+        }.get(handle, QPointF(cx, cy))
+
+    def _box_ready(self) -> bool:
+        return bool(self.fit_box) and float(self.box_w or 0.0) > 0.01 and float(self.box_h or 0.0) > 0.01
+
+    def set_fit_box(self, enabled: bool):
+        """开关「拖框重排（自动换行）」：开启时以当前可见大小作为方框，字号保持不变、不缩放；
+        关闭时把自动选出的每行/每列字数写回 chars，变回普通排版（画面不跳）。"""
+        enabled = bool(enabled)
+        if enabled == bool(self.fit_box):
+            return
+        # 旧的中心（方框模式中心是本地原点，普通模式中心是内容框中心）
+        old_center = self.mapToScene(QPointF(0.0, 0.0) if self.fit_box else self._rect.center())
+        if enabled:
+            sw = max(float(self.stroke_w), 0.0)
+            if self.bubble != "none":
+                sw = max(sw, float(self.bubble_w))
+            body = getattr(self, "_body", QRectF())
+            has_content = bool(str(self.text).strip()) or bool(self.heart_end)
+            if has_content and body.width() > 0.01 and body.height() > 0.01:
+                self.box_w = body.width() + 2.0 * sw
+                self.box_h = body.height() + 2.0 * sw
+                self._box_placeholder = False
+            else:
+                self.box_w = self.box_h = 0.0      # 空文字：先占位，等文字进来再按自然大小定框
+                self._box_placeholder = True
+            self.fit_box = True
+        else:
+            # 关闭方框：把自动选出的每行/每列字数写回 chars，普通排版 + 当前等比比例
+            # 与方框里的版式完全一致，画面不跳
+            per = int(getattr(self, "_fit_per", 0) or 0)
+            if per > 0:
+                self.chars = max(1, min(80, per))
+            self.fit_box = False
+        self._recalc()
+        new_center = self.mapToScene(QPointF(0.0, 0.0) if self.fit_box else self._rect.center())
+        self.setPos(self.pos() + (old_center - new_center))
+        self.update()
+
+    def apply_stretch(self, sx: float | None = None, sy: float | None = None):
+        """设置拉宽/拉长比例。普通模式改 scale（拉伸字形）；方框模式按比例改变方框大小，字号不变、只重排换行。"""
+        if self._box_ready():
+            cur_x = max(1e-6, float(self.scale_x))
+            cur_y = max(1e-6, float(self.scale_y))
+            if sx is not None and abs(float(sx) - cur_x) > 1e-4:
+                self.box_w = max(6.0, float(self.box_w) * float(sx) / cur_x)
+            if sy is not None and abs(float(sy) - cur_y) > 1e-4:
+                self.box_h = max(6.0, float(self.box_h) * float(sy) / cur_y)
+            self._recalc()
+            self.update()
+            return
+        kw = {}
+        if sx is not None:
+            kw["scale_x"] = max(TEXT_SCALE_MIN, min(TEXT_SCALE_MAX, float(sx)))
+        if sy is not None:
+            kw["scale_y"] = max(TEXT_SCALE_MIN, min(TEXT_SCALE_MAX, float(sy)))
+        if kw:
+            self.set_style(**kw)
+
+    def reset_stretch(self):
+        """还原为原比例：普通模式清空拉宽/拉长；方框模式把方框恢复为当前字号的文字自然大小（不改字号）。"""
+        if self.fit_box:
+            self.box_w = 0.0
+            self.box_h = 0.0
+            self.scale_x = 1.0
+            self.scale_y = 1.0
+            self._recalc()
+            self.update()
+        else:
+            self.set_style(scale_x=1.0, scale_y=1.0)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -707,6 +1585,19 @@ class StrokeTextItem(QGraphicsItem):
                 self._d0 = max(8.0, math.hypot(e.scenePos().x() - c.x(),
                                                e.scenePos().y() - c.y()))
                 self._size0 = float(self.size)
+                self._sx0 = float(self.scale_x)
+                self._sy0 = float(self.scale_y)
+                self._box_w0 = float(self.box_w)
+                self._box_h0 = float(self.box_h)
+                self._rect0 = QRectF(self._rect)
+                self._body0 = QRectF(self._body)
+                self._ax0, self._ay0 = self._local_axis(e.scenePos(), c)
+                if h != "rot":
+                    # 对边/对角锚点：拖哪条边就固定对边（或对角），手柄紧贴光标
+                    self._anchor_scene = self.mapToScene(self._anchor_point(h, self._rect))
+                    dx0, dy0 = self._local_axis(e.scenePos(), self._anchor_scene)
+                    self._dx0 = abs(dx0)
+                    self._dy0 = abs(dy0)
                 self._sw0 = float(self.stroke_w)
                 self._bp0 = float(self.bubble_pad)
                 self._bw0 = float(self.bubble_w)
@@ -731,17 +1622,58 @@ class StrokeTextItem(QGraphicsItem):
                     rot = 0.0
                 self.setRotation(rot)
                 self.update()
-            else:
+            elif e.modifiers() & Qt.ShiftModifier:
+                # 按住 Shift：等比缩放（不改变拉伸比例）。方框模式缩的是方框，普通模式按字号等比缩放
                 d = math.hypot(p.x() - c.x(), p.y() - c.y())
                 f = d / self._d0
-                size = max(8.0, min(400.0, self._size0 * f))
-                k = size / self._size0
-                self.set_style(size=size,
-                               stroke_w=max(0.0, min(20.0, self._sw0 * k)),
-                               bubble_pad=max(0.0, min(200.0, self._bp0 * k)),
-                               bubble_w=max(0.0, min(40.0, self._bw0 * k)))
+                if self._box_ready():
+                    self.box_w = max(6.0, self._box_w0 * f)
+                    self.box_h = max(6.0, self._box_h0 * f)
+                    self._recalc()
+                    self.update()
+                else:
+                    size = max(8.0, min(400.0, self._size0 * f))
+                    k = size / self._size0
+                    self.set_style(size=size,
+                                   stroke_w=max(0.0, min(20.0, self._sw0 * k)),
+                                   bubble_pad=max(0.0, min(200.0, self._bp0 * k)),
+                                   bubble_w=max(0.0, min(40.0, self._bw0 * k)))
                 # 等比缩放时保持中心不动
                 self.setPos(c - self.transformOriginPoint())
+            else:
+                # 自由拉伸 / 拉方框：
+                #   左右边 → 只拉宽/压窄；上下边 → 只拉长/压扁；四角 → 宽高同时独立变化；
+                #   拖动的这一边紧贴光标，对边/对角固定不动。方框模式下改的是方框，文字只重排换行，字号不变。
+                h = self._handle
+                dx, dy = self._local_axis(p, self._anchor_scene)
+                has_x = h in ("tl", "tr", "bl", "br", "ml", "mr")
+                has_y = h in ("tl", "tr", "bl", "br", "tc", "bc")
+                # 光标到锚点的距离 = 这一轴的新外框尺寸
+                new_w = abs(dx) if has_x else float(self._rect0.width())
+                new_h = abs(dy) if has_y else float(self._rect0.height())
+                if self._box_ready():
+                    if has_x:
+                        self.box_w = max(6.0, min(20000.0, new_w))
+                    if has_y:
+                        self.box_h = max(6.0, min(20000.0, new_h))
+                    self._recalc()
+                    self.update()
+                else:
+                    # 非方框模式：把光标距离换算成文字内容的拉伸比例（扣掉外框留白 gap，外框边正好跟手）
+                    rw0, rh0 = max(4.0, self._rect0.width()), max(4.0, self._rect0.height())
+                    bw0, bh0 = max(1.0, self._body0.width()), max(1.0, self._body0.height())
+                    gap_w, gap_h = max(0.0, rw0 - bw0), max(0.0, rh0 - bh0)
+                    sx, sy = self._sx0, self._sy0
+                    if has_x:
+                        sx = self._sx0 * max(4.0, new_w - gap_w) / bw0
+                    if has_y:
+                        sy = self._sy0 * max(4.0, new_h - gap_h) / bh0
+                    sx = max(TEXT_SCALE_MIN, min(TEXT_SCALE_MAX, sx))
+                    sy = max(TEXT_SCALE_MIN, min(TEXT_SCALE_MAX, sy))
+                    self.set_style(scale_x=round(sx, 4), scale_y=round(sy, 4))
+                # 对边/对角固定：把新框的锚点平移回按下时的场景位置
+                now = self.mapToScene(self._anchor_point(h, self._rect))
+                self.setPos(self.pos() + (self._anchor_scene - now))
             e.accept()
             return
         super().mouseMoveEvent(e)
@@ -756,6 +1688,10 @@ class StrokeTextItem(QGraphicsItem):
         super().mouseReleaseEvent(e)
 
     def hoverMoveEvent(self, e):
+        pick = hearts.hit(self, e.pos())
+        if pick:
+            self.setCursor(Qt.SizeFDiagCursor if pick[1] == "scale" else Qt.SizeAllCursor)
+            return super().hoverMoveEvent(e)
         h = self._hit_handle(e.pos())
         if h == "rot":
             self.setCursor(Qt.CrossCursor)
@@ -793,6 +1729,18 @@ class StrokeTextItem(QGraphicsItem):
             "bubble_fill": self.bubble_fill, "bubble_stroke": self.bubble_stroke,
             "bubble_w": self.bubble_w, "bubble_pad": self.bubble_pad,
             "tail": self.tail, "rot": self.rotation(),
+            "fill_mode": self.fill_mode, "color2": self.color2,
+            "heart_end": self.heart_end, "heart_color": self.heart_color,
+            "heart_style": self.heart_style, "heart_size": self.heart_size,
+            "hand": self.hand, "accents": self.accents,
+            "brush_ink": self.brush_ink,
+            "accent_edits": self.accent_edits,
+            "manga_style": self.manga_style, "manga_amount": self.manga_amount,
+            "manga_marks": self.manga_marks, "manga_palette": self.manga_palette,
+            "tilt": self.tilt, "spacing": self.spacing,
+            "scale_x": self.scale_x, "scale_y": self.scale_y,
+            "fit_box": self.fit_box, "box_w": self.box_w, "box_h": self.box_h,
+            "box_placeholder": self._box_placeholder,
             "x": self.pos().x(), "y": self.pos().y(),
             "z": self.zValue(), "visible": self.isVisible(),
         }
@@ -809,17 +1757,37 @@ class StrokeTextItem(QGraphicsItem):
             bubble_stroke=d.get("bubble_stroke", "#000000"),
             bubble_w=d.get("bubble_w", 4.0), bubble_pad=d.get("bubble_pad", 26.0),
             tail=d.get("tail", "bl"),
+            fill_mode=d.get("fill_mode", "solid"), color2=d.get("color2", "#FF7BC8"),
+            heart_end=bool(d.get("heart_end", False)),
+            heart_color=d.get("heart_color", "#FF2D55"),
+            heart_style=d.get("heart_style", "emoji"),
+            hand=d.get("hand", False), accents=d.get("accents", False),
+            brush_ink=d.get("brush_ink", False),
+            accent_edits=d.get("accent_edits", hearts.DEFAULT),
+            manga_style=d.get("manga_style", ""), manga_amount=d.get("manga_amount", 100),
+            manga_marks=d.get("manga_marks", True),
+            manga_palette=d.get("manga_palette", "original"),
+            tilt=d.get("tilt", 13), spacing=d.get("spacing", 100),
+            heart_size=d.get("heart_size", 100),
+            scale_x=d.get("scale_x", 1.0), scale_y=d.get("scale_y", 1.0),
+            fit_box=bool(d.get("fit_box", False)),
+            box_w=d.get("box_w", 0.0), box_h=d.get("box_h", 0.0),
         )
         item.setPos(d.get("x", 0.0), d.get("y", 0.0))
         item.setRotation(float(d.get("rot", 0.0)))
         item.setZValue(float(d.get("z", TEXT_Z0)))
         item.setVisible(bool(d.get("visible", True)))
+        if bool(d.get("box_placeholder", False)):
+            item._box_placeholder = True
         return item
 
 
 # --------------------------------------------------------------------- 画布
 
 class Canvas(QGraphicsView):
+    edited = Signal()
+    mask_selected = Signal(object)
+    accent_changed = Signal(object)
     message = Signal(str)
     text_selected = Signal(object)
     text_edit_requested = Signal(object)
@@ -827,6 +1795,7 @@ class Canvas(QGraphicsView):
     brush_changed = Signal(int)
     zoom_changed = Signal(float)
     view_changed = Signal()
+    layers_resetting = Signal()
     layers_changed = Signal()
 
     def __init__(self, parent=None):
@@ -867,7 +1836,11 @@ class Canvas(QGraphicsView):
                                stroke_color="#000000", stroke_w=3, bold=True, chars=10,
                                vertical=False, bubble="none", bubble_fill="#FFFFFF",
                                bubble_stroke="#000000", bubble_w=4.0, bubble_pad=26.0,
-                               tail="bl")
+                               tail="bl", fill_mode="solid", color2="#FF7BC8",
+                               heart_end=False, heart_color="#FF2D55",
+                               heart_style="emoji", heart_size=100, hand=False, accents=False,
+                               tilt=13, spacing=100, brush_ink=False,
+                               scale_x=1.0, scale_y=1.0)
 
         self.img_item: RasterItem | None = None
         self.cursor_item = None
@@ -883,13 +1856,21 @@ class Canvas(QGraphicsView):
         self._pan_from = QPointF()
         self._space = False
         self._drag_text = None
+        self._accent_drag = None
         self._drag_start = None
-        self._drag_rot0 = 0.0
-        self._drag_size0 = 40.0
+        self._before_drag = None
         self._dirty = False
+        self.mask_editor = BlackMaskEditor(self)
         self._auto_fit = True
         self._hint_text_new = False
         self._cursor_key = None
+        # 快速切图时合并待执行的刷新，画布关闭后不再回调已经销毁的视图。
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self.fit)
+        self._effect_timer = QTimer(self)
+        self._effect_timer.setSingleShot(True)
+        self._effect_timer.timeout.connect(self.warm_effect)
 
         self._make_cursor()
 
@@ -1029,8 +2010,12 @@ class Canvas(QGraphicsView):
     # ---------------------------------------------------------------- 载入
 
     def set_image(self, img: Image.Image, path: Path, offscreen: bool = False):
+        self.finish_accent()
+        self.mask_editor.clear()
+        # 图层行的 UserRole 持有 QGraphicsItem 指针，必须在 scene.clear() 销毁图元前释放。
+        self.layers_resetting.emit()
         self.src_has_alpha = _image_has_transparency(img)
-        self.base_img = img.convert("RGBA")
+        self.base_img = img if img.mode == "RGBA" else img.convert("RGBA")
         self.src_path = path
         self.mosaic_layers.clear()
         self.active_mosaic = None
@@ -1071,13 +2056,13 @@ class Canvas(QGraphicsView):
 
         sc.setSceneRect(-PAD, -PAD, w + 2 * PAD, h + 2 * PAD)
         if not offscreen:
-            QTimer.singleShot(0, self.fit)
+            self._fit_timer.start(0)
             # 预热当前参数的效果图，第一笔不卡
-            QTimer.singleShot(30, self.warm_effect)
+            self._effect_timer.start(30)
             self.layers_changed.emit()
 
     def warm_effect(self):
-        if self.active_mosaic is not None:
+        if self.active_mosaic is not None and self.effect != "black" and self.tool in ("brush", "rect"):
             if self.active_mosaic._src_dirty:
                 self._refresh_single_mosaic_source(self.active_mosaic)
             self.active_mosaic.engine.effect_image(self.effect, self.block, self.blur_r)
@@ -1122,16 +2107,26 @@ class Canvas(QGraphicsView):
     def _compute_below_source(self, target: MosaicLayer) -> tuple[Image.Image, bool]:
         """合成位于 target 下方的所有可见图层（原图 + 下方文字层/打码层），让上层马赛克真正打码下方文字。"""
         tz = target.item.zValue()
-        below = [it for it in reversed(self.layer_stack())
-                 if it.zValue() < tz and it.isVisible()]
+        below = self._visible_layers(above=tz)
         if not below:
             return self.base_img, True
-        comp = self.img_item.img.copy()
+        return qimage_to_pil(self._composite(below)), False
+
+    def _visible_layers(self, above=math.inf, include_mosaic=True):
+        return [it for it in reversed(self.layer_stack())
+                if it.isVisible() and it.zValue() < above and
+                (not isinstance(it, RasterItem) or (include_mosaic and it.owner.strokes))]
+
+    def _composite(self, layers):
+        """离屏只绘制可见内容，避免修改画布的选区、手柄和光标。"""
+        comp = QImage(self.img_item.img)
+        if not layers:
+            return comp
         p = QPainter(comp)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         opt = QStyleOptionGraphicsItem()
-        for it in below:
+        for it in layers:
             if isinstance(it, RasterItem):
                 p.drawImage(0, 0, it.img)
             elif isinstance(it, StrokeTextItem):
@@ -1144,7 +2139,7 @@ class Canvas(QGraphicsView):
                     it._no_handles = False
                 p.restore()
         p.end()
-        return qimage_to_pil(comp), False
+        return comp
 
     def _refresh_single_mosaic_source(self, ml: MosaicLayer, force: bool = False, local_only: bool = False):
         if self.base_img is None or self.img_item is None:
@@ -1171,6 +2166,7 @@ class Canvas(QGraphicsView):
         """文字内容/样式/位置/旋转改动后，若上方有打码层则即时重算打码效果。"""
         if item is None:
             return
+        self.mark_edited()
         z = item.zValue()
         if any(ml.item.zValue() > z for ml in self.mosaic_layers):
             self.sync_mosaic_sources(above_z=z, force=True)
@@ -1207,7 +2203,6 @@ class Canvas(QGraphicsView):
 
     def _on_text_geometry_changed(self, item):
         """文字被拖着手柄缩放/旋转后：标脏 + 让右侧面板同步数值 + 刷新上方打码层。"""
-        self._dirty = True
         self.notify_text_changed(item)
         self.text_selected.emit(item)
 
@@ -1217,6 +2212,11 @@ class Canvas(QGraphicsView):
 
     # ---------------------------------------------------------------- 撤销
 
+    def mark_edited(self):
+        if not self._dirty:
+            self._dirty = True
+            self.edited.emit()
+
     def _state(self):
         act_idx = self.mosaic_layers.index(self.active_mosaic) if self.active_mosaic in self.mosaic_layers else 0
         return (
@@ -1225,14 +2225,18 @@ class Canvas(QGraphicsView):
             [t.to_dict() for t in self.texts],
         )
 
-    def snapshot(self):
-        self._undo.append(self._state())
+    def snapshot(self, before=None):
+        self._undo.append(self._state() if before is None else before)
         if len(self._undo) > 40:
             self._undo.pop(0)
         self._redo.clear()
 
     def _restore(self, state, local_only: bool = False):
+        self.finish_accent(cancel=True)
         self._end_peek()
+        mask_index = self.mask_editor.index
+        self.mask_editor.clear()
+        self.layers_resetting.emit()
         m_dicts, act_idx, texts = state
         for ml in self.mosaic_layers:
             self.scene().removeItem(ml.item)
@@ -1269,26 +2273,49 @@ class Canvas(QGraphicsView):
             self.scene().clearSelection()
             self.text_selected.emit(None)
             self.layers_changed.emit()
+            if (self.mask_editor.enabled and self.active_mosaic.item.isVisible()
+                    and 0 <= mask_index < len(self.strokes) and self.strokes[mask_index].effect == "black"):
+                self.mask_editor.select(self.active_mosaic, mask_index)
 
     def undo(self):
+        if self._accent_drag:
+            self.finish_accent(cancel=True)
+            return
+        if self._active is not None:
+            self._commit_brush()
+        if self.mask_editor.drag:
+            self.mask_editor.finish(cancel=True)
+            return
         if not self._undo:
             self.message.emit("没有可撤销的操作")
             return
         self._redo.append(self._state())
         self._restore(self._undo.pop())
+        self.mark_edited()
         self.message.emit("已撤销")
 
     def redo(self):
+        self.finish_accent(cancel=True)
+        self.mask_editor.finish(cancel=True)
         if not self._redo:
             self.message.emit("没有可重做的操作")
             return
         self._undo.append(self._state())
         self._restore(self._redo.pop())
+        self.mark_edited()
         self.message.emit("已重做")
 
     # ---------------------------------------------------------------- 工具
 
     def set_tool(self, tool: str):
+        if tool != "text":
+            self.finish_accent()
+        if self._active is not None:
+            self._commit_brush()
+        if tool != "mask":
+            self.mask_editor.clear()
+        if tool != "text":
+            self.scene().clearSelection()
         self.tool = tool
         self._active = None
         self._clear_live()
@@ -1298,6 +2325,9 @@ class Canvas(QGraphicsView):
             self.setDragMode(QGraphicsView.NoDrag)
         self._cursor_key = None
         self._sync_cursor()
+        if tool == "mask":
+            self.scene().clearSelection()
+            self.mask_editor.select_latest()
 
     def set_brush(self, value: int):
         self.brush = max(4, min(300, int(value)))
@@ -1310,6 +2340,10 @@ class Canvas(QGraphicsView):
         """保留亚像素精度的场景坐标（mapToScene(QPoint) 会取整，放大时笔迹发锯齿）。"""
         inv, _ = self.viewportTransform().inverted()
         return inv.map(e.position())
+
+    def drawForeground(self, painter, rect):
+        super().drawForeground(painter, rect)
+        self.mask_editor.draw(painter)
 
     def wheelEvent(self, e):
         if self.base_img is None:
@@ -1335,6 +2369,11 @@ class Canvas(QGraphicsView):
     def mousePressEvent(self, e):
         if self.base_img is None:
             return super().mousePressEvent(e)
+        if self._accent_drag:
+            if e.button() == Qt.RightButton:
+                self.finish_accent(cancel=True)
+            e.accept()
+            return
 
         if e.button() == Qt.MiddleButton or (e.button() == Qt.LeftButton and self._space):
             self._panning = True
@@ -1342,6 +2381,10 @@ class Canvas(QGraphicsView):
             self._pan_from = e.position().toPoint()
             self.viewport().setCursor(Qt.ClosedHandCursor)
             self.view_changed.emit()
+            e.accept()
+            return
+        if e.button() == Qt.RightButton and self.mask_editor.drag:
+            self.mask_editor.finish(cancel=True)
             e.accept()
             return
         if e.button() == Qt.RightButton and self._rect_start is not None:
@@ -1354,6 +2397,10 @@ class Canvas(QGraphicsView):
             return super().mousePressEvent(e)
 
         sp = self._scene_pt(e)
+
+        if self.mask_editor.press(sp, e.modifiers()):
+            e.accept()
+            return
 
         if self.tool in ("brush", "eraser"):
             if self.active_mosaic is None:
@@ -1373,7 +2420,7 @@ class Canvas(QGraphicsView):
             ml.engine.begin(self._active)
             self._paint_point((sp.x(), sp.y()))
             self._sync_cursor(sp)
-            self._dirty = True
+            self.mark_edited()
             e.accept()
             return
 
@@ -1391,14 +2438,20 @@ class Canvas(QGraphicsView):
         # 嵌字工具：单击只做点选 / 取消选中，绝不新建（新建靠双击空白或「＋ 新建文字」）
         hit = self._text_at(sp)
         if hit is not None:
-            self.snapshot()
-            self._drag_text = hit
-            self._drag_start = hit.pos()
-            self._drag_rot0 = hit.rotation()
-            self._drag_size0 = hit.size
+            pick = hearts.hit(hit, hit.mapFromScene(sp))
             self.scene().clearSelection()
             hit.setSelected(True)
+            hit.accent_index = pick[0] if pick else None
+            hit.update()
             self.text_selected.emit(hit)
+            if pick:
+                self._accent_drag = hearts.Drag(hit, pick, sp)
+                self.message.emit("拖动爱心移动，拖白色方点缩放。点文字返回整组。")
+                e.accept()
+                return
+            self._before_drag = self._state()
+            self._drag_text = hit
+            self._drag_start = hit.to_dict()
             return super().mousePressEvent(e)
 
         self.scene().clearSelection()
@@ -1410,6 +2463,10 @@ class Canvas(QGraphicsView):
         e.accept()
 
     def mouseMoveEvent(self, e):
+        if self._accent_drag:
+            self._accent_drag.move(self, self._scene_pt(e))
+            e.accept()
+            return
         if self._panning:
             pos = e.position().toPoint()
             delta = pos - self._pan_from
@@ -1422,6 +2479,10 @@ class Canvas(QGraphicsView):
             return
 
         sp = self._scene_pt(e)
+        if self.mask_editor.enabled and self._rect_start is None and not self._space:
+            self.mask_editor.move(sp, e.modifiers())
+            e.accept()
+            return
         if self._active is not None:
             last = self._active.points[-1]
             # 按屏幕距离采样：约 2 屏幕像素一个点，再由引擎做曲线平滑
@@ -1443,6 +2504,16 @@ class Canvas(QGraphicsView):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if self._accent_drag and e.button() == Qt.LeftButton:
+            self._accent_drag.move(self, self._scene_pt(e))
+            self.finish_accent()
+            e.accept()
+            return
+        if self.mask_editor.drag and e.button() == Qt.LeftButton:
+            self.mask_editor.move(self._scene_pt(e), e.modifiers())
+            self.mask_editor.finish()
+            e.accept()
+            return
         if self._panning:
             self._panning = False
             if self._space:
@@ -1473,42 +2544,56 @@ class Canvas(QGraphicsView):
                     if not r.isEmpty():
                         ml.strokes.append(s)
                         ml.item.update(QRectF(r))
+                        if s.effect == "black":
+                            self.mask_editor.select(ml, len(ml.strokes) - 1)
+                            self.message.emit("拖动黑幕移动，方点缩放，圆点旋转。按 V 可重新选中。")
                         if any(m.item.zValue() > ml.item.zValue() for m in self.mosaic_layers):
                             self.sync_mosaic_sources(above_z=ml.item.zValue(), force=True)
-                        self._dirty = True
+                        self.mark_edited()
             e.accept()
             return
 
         if self._active is not None:
-            self._finish_stroke()
-            ml = self.active_mosaic
-            if self._active.points and ml is not None:
-                ml.strokes.append(self._active)
-            self._active = None
-            self._clear_live()
-            if ml is not None and any(m.item.zValue() > ml.item.zValue() for m in self.mosaic_layers):
-                self.sync_mosaic_sources(above_z=ml.item.zValue(), force=True)
-            self._dirty = True
+            self._commit_brush()
             e.accept()
             return
 
         super().mouseReleaseEvent(e)
         if self._drag_text is not None:
-            same = (self._drag_text.pos() == self._drag_start
-                    and self._drag_text.rotation() == self._drag_rot0
-                    and abs(self._drag_text.size - self._drag_size0) < 0.01)
-            if same and self._undo:
-                self._undo.pop()  # 只是点选没改动，不占撤销记录
-            elif not same:
+            if self._drag_text.to_dict() != self._drag_start:
+                self.snapshot(self._before_drag)
                 self.notify_text_changed(self._drag_text)
+            self._before_drag = None
             self._drag_text = None
             self._drag_start = None
+
+    def _commit_brush(self):
+        self._finish_stroke()
+        ml = self.active_mosaic
+        if self._active.points and ml is not None:
+            # 收笔后点集不再改变，连续撤销快照可以安全复用。
+            self._active.points = tuple(self._active.points)
+            ml.strokes.append(self._active)
+        self._active = None
+        self._clear_live()
+        if ml is not None and any(m.item.zValue() > ml.item.zValue() for m in self.mosaic_layers):
+            self.sync_mosaic_sources(above_z=ml.item.zValue(), force=True)
+        self.mark_edited()
 
     def mouseDoubleClickEvent(self, e):
         if self.tool == "text" and e.button() == Qt.LeftButton:
             sp = self.mapToScene(e.position().toPoint())
             hit = self._text_at(sp)
             if hit is not None:
+                pick = hearts.hit(hit, hit.mapFromScene(sp))
+                if pick:
+                    self.scene().clearSelection()
+                    hit.setSelected(True)
+                    hit.accent_index = pick[0]
+                    hit.update()
+                    self.text_selected.emit(hit)
+                    e.accept()
+                    return
                 hit.setSelected(True)
                 self.text_selected.emit(hit)
                 self.text_edit_requested.emit(hit)
@@ -1519,7 +2604,88 @@ class Canvas(QGraphicsView):
             return
         super().mouseDoubleClickEvent(e)
 
+    def finish_accent(self, cancel=False):
+        drag, self._accent_drag = self._accent_drag, None
+        if drag:
+            drag.finish(self, cancel)
+
+    def modify_accent(self, *, dx=None, dy=None, percent=None, reset=False):
+        self.finish_accent()
+        item = self.selected_text()
+        if not item or item.accent_index is None:
+            return
+        i = item.accent_index
+        w, h = hearts.unit(item)
+        x, y, scale = item.accent_edits[i]
+        value = hearts.DEFAULT[i] if reset else (
+            x if dx is None else hearts.offset(dx / w),
+            y if dy is None else hearts.offset(dy / h),
+            scale if percent is None else max(0, min(hearts.MAX_SIZE, round(percent))))
+        if value != item.accent_edits[i]:
+            self.snapshot()
+            item.set_accent(i, value)
+            self.notify_text_changed(item)
+            self.accent_changed.emit(item)
+
+    def move_texts(self, dx, dy):
+        items = [t for t in self.texts if t.isSelected()]
+        if not items or not (dx or dy):
+            return
+        if len(items) == 1 and items[0].accent_index is not None:
+            t = items[0]
+            x, y, _ = hearts.pixels(t, t.accent_index)
+            delta = t.mapFromScene(QPointF(dx, dy)) - t.mapFromScene(QPointF())
+            self.modify_accent(dx=x + delta.x(), dy=y + delta.y())
+            return
+        self.snapshot()
+        for t in items:
+            t.moveBy(dx, dy)
+        self.notify_text_changed(min(items, key=lambda t: t.zValue()))
+
     def keyPressEvent(self, e):
+        if self.tool == "text" and self.selected_text():
+            if e.key() == Qt.Key_Escape:
+                item = self.selected_text()
+                if self._accent_drag:
+                    self.finish_accent(cancel=True)
+                    e.accept()
+                    return
+                if item.accent_index is not None:
+                    item.accent_index = None
+                    item.update()
+                    self.accent_changed.emit(item)
+                    e.accept()
+                    return
+                self.scene().clearSelection()
+                self.text_selected.emit(None)
+                e.accept()
+                return
+            axes = {Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1), Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0)}
+            if e.key() in axes:
+                dx, dy = axes[e.key()]
+                step = 10 if e.modifiers() & Qt.ShiftModifier else 1
+                self.move_texts(dx * step, dy * step)
+                e.accept()
+                return
+        if self.mask_editor.selected:
+            if e.key() == Qt.Key_Escape:
+                if self.mask_editor.drag:
+                    self.mask_editor.finish(cancel=True)
+                else:
+                    self.mask_editor.clear()
+                e.accept()
+                return
+            if e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+                self.mask_editor.modify(remove=True)
+                e.accept()
+                return
+            offset = {Qt.Key_Up: (0,-1), Qt.Key_Down: (0,1), Qt.Key_Left: (-1,0), Qt.Key_Right: (1,0)}
+            if e.key() in offset:
+                dx, dy = offset[e.key()]
+                step = 10 if e.modifiers() & Qt.ShiftModifier else 1
+                self.mask_editor.modify(dx=dx*step, dy=dy*step)
+                e.accept()
+                return
         if e.key() == Qt.Key_Space and not e.isAutoRepeat():
             self._space = True
             if self.base_img is not None:
@@ -1565,6 +2731,8 @@ class Canvas(QGraphicsView):
 
     def focusOutEvent(self, e):
         # 切走窗口时松开按键可能收不到 keyRelease，这里兜底
+        self.finish_accent()
+        self.mask_editor.finish()
         self._space = False
         self._panning = False
         self._end_peek()
@@ -1578,9 +2746,15 @@ class Canvas(QGraphicsView):
 
     def _text_at(self, sp: QPointF):
         """返回 scene 点上最上层的文字图元，没有则 None。"""
+        # 已选爱心的手柄可能伸到另一图层上，仍允许完成当前调整。
+        selected = self.selected_text()
+        if selected and selected.accent_index is not None:
+            pick = hearts.hit(selected, selected.mapFromScene(sp))
+            if pick and pick[0] == selected.accent_index:
+                return selected
         best = None
         for item in sorted(self.texts, key=lambda t: t.zValue(), reverse=True):
-            if item.isVisible() and item.sceneBoundingRect().contains(sp):
+            if item.isVisible() and item.shape().contains(item.mapFromScene(sp)):
                 best = item
                 break
         return best
@@ -1598,7 +2772,6 @@ class Canvas(QGraphicsView):
         self.scene().clearSelection()
         item.setSelected(True)
         self.text_selected.emit(item)
-        self._dirty = True
         self.layers_changed.emit()
         return item
 
@@ -1630,7 +2803,7 @@ class Canvas(QGraphicsView):
         self.mosaic_layers.append(ml)
         self.active_mosaic = ml
         self._refresh_single_mosaic_source(ml, force=True)
-        self._dirty = True
+        self.mark_edited()
         self.layers_changed.emit()
         self.message.emit(f"已新建「{name}」（置于顶层，可直接打码覆盖下方文字）")
         return ml
@@ -1638,10 +2811,12 @@ class Canvas(QGraphicsView):
     def set_active_mosaic(self, ml: MosaicLayer):
         if ml not in self.mosaic_layers:
             return
+        if self.mask_editor.layer is not ml:
+            self.mask_editor.clear()
         self.active_mosaic = ml
         if ml._src_dirty:
             self._refresh_single_mosaic_source(ml)
-        QTimer.singleShot(0, self.warm_effect)
+        self._effect_timer.start(0)
 
     def apply_layer_order(self, top_to_bottom: list, record_undo: bool = False):
         if record_undo:
@@ -1650,7 +2825,7 @@ class Canvas(QGraphicsView):
         for i, it in enumerate(top_to_bottom):
             it.setZValue(10 + (n - i))
         self.sync_mosaic_sources(force=True)
-        self._dirty = True
+        self.mark_edited()
         self.layers_changed.emit()
 
     def move_layer(self, item, d: int):
@@ -1668,14 +2843,17 @@ class Canvas(QGraphicsView):
     def set_layer_visible(self, item, visible: bool):
         if item.isVisible() == visible:
             return
+        if not visible and getattr(item, "owner", None) is self.mask_editor.layer:
+            self.mask_editor.clear()
         self.snapshot()
         item.setVisible(visible)
         if not visible and isinstance(item, StrokeTextItem):
             item.setSelected(False)
         self.sync_mosaic_sources(above_z=item.zValue(), force=True)
-        self._dirty = True
+        self.mark_edited()
 
     def delete_layer(self, item):
+        self.mask_editor.clear()
         if isinstance(item, StrokeTextItem):
             if item not in self.texts:
                 return
@@ -1685,7 +2863,7 @@ class Canvas(QGraphicsView):
             self.texts.remove(item)
             self.sync_mosaic_sources(above_z=z, force=True)
             self.text_selected.emit(None)
-            self._dirty = True
+            self.mark_edited()
             self.layers_changed.emit()
             self.message.emit("已删除文字图层")
             return
@@ -1699,14 +2877,14 @@ class Canvas(QGraphicsView):
                 if self.active_mosaic is ml:
                     self.active_mosaic = max(self.mosaic_layers, key=lambda m: m.item.zValue())
                 self.sync_mosaic_sources(above_z=z, force=True)
-                self._dirty = True
+                self.mark_edited()
                 self.layers_changed.emit()
                 self.message.emit(f"已删除 {ml.name}")
             else:
                 ml.strokes.clear()
                 ml.engine.rebuild([])
                 ml.item.update()
-                self._dirty = True
+                self.mark_edited()
                 self.message.emit(f"已清空 {ml.name}")
 
     def set_default_text_style(self, **kw):
@@ -1717,9 +2895,19 @@ class Canvas(QGraphicsView):
         return sel[0] if sel else None
 
     def delete_selected_text(self):
-        item = self.selected_text()
-        if item is not None:
-            self.delete_layer(item)
+        items = [t for t in self.texts if t.isSelected()]
+        if len(items) == 1 and items[0].accent_index is not None:
+            self.modify_accent(percent=0)
+            self.message.emit("已隐藏这颗心。可在爱心面板点「复位」恢复。")
+            return
+        if items:
+            self.snapshot()
+            for item in items:
+                self.scene().removeItem(item)
+                self.texts.remove(item)
+            self.sync_mosaic_sources(above_z=min(t.zValue() for t in items), force=True)
+            self.text_selected.emit(None)
+            self.mark_edited()
 
     # ---------------------------------------------------------------- 导出
 
@@ -1727,32 +2915,17 @@ class Canvas(QGraphicsView):
         if self.base_img is None:
             return None
         self._end_peek()
-        self.scene().clearSelection()
-        if self.cursor_item is not None:
-            self.cursor_item.setVisible(False)
-        if self.cursor_ring is not None:
-            self.cursor_ring.setVisible(False)
-        self._clear_live()
-        saved_vis = None
-        if not include_mosaic:
-            saved_vis = [(ml.item, ml.item.isVisible()) for ml in self.mosaic_layers]
-            for it, _v in saved_vis:
-                it.setVisible(False)
-        w, h = self.base_img.size
-        out = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-        out.fill(Qt.transparent)
-        try:
-            p = QPainter(out)
-            p.setRenderHint(QPainter.Antialiasing, True)
-            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            self.scene().render(p, QRectF(0, 0, w, h), QRectF(0, 0, w, h))
-            p.end()
-        finally:
-            if saved_vis is not None:
-                for it, v in saved_vis:
-                    it.setVisible(v)
-        self._sync_cursor()
-        return out
+        return self._composite(self._visible_layers(include_mosaic=include_mosaic))
+
+    def export_pair(self, masked_only=False):
+        full = self.render_full()
+        if full is None or full.isNull():
+            raise RuntimeError("无法合成图片，请检查可用内存")
+        if masked_only or not self.has_visible_texts():
+            return full, None
+        if not any(ml.item.isVisible() and ml.strokes for ml in self.mosaic_layers):
+            return full, full
+        return full, self.render_full(False)
 
     def render_png_bytes(self, include_mosaic: bool = True) -> bytes | None:
         img = self.render_full(include_mosaic=include_mosaic)
@@ -1761,11 +2934,11 @@ class Canvas(QGraphicsView):
         return _qimage_to_png_bytes(img, has_alpha=self.src_has_alpha)
 
     def has_visible_texts(self) -> bool:
-        return any(t.isVisible() and t.text.strip() for t in self.texts)
+        return any(t.isVisible() and (t.text.strip() or getattr(t, "heart_end", False)) for t in self.texts)
 
     def export_edit_state(self):
         """打包当前图片的完整编辑状态（用于切图暂存与批量导出）。"""
-        if self.base_img is None or not self.has_marks():
+        if self.base_img is None or not (self.has_marks() or self._undo or self._redo):
             return None
         return (self._state(), list(self._undo), list(self._redo), self._mosaic_seq)
 
@@ -1786,7 +2959,7 @@ class Canvas(QGraphicsView):
 # --------------------------------------------------------------------- 批量导出弹窗
 
 class BatchExportDialog(QDialog):
-    """选择本组中需要导出的图片，并一键批量导出（每张仍导出带信息 + 无信息两份）。"""
+    """按当前输出模式批量导出，可停止排入新任务。"""
 
     def __init__(self, win: "MainWindow"):
         super().__init__(win)
@@ -1799,7 +2972,9 @@ class BatchExportDialog(QDialog):
         v.setContentsMargins(16, 14, 16, 14)
         v.setSpacing(10)
 
-        tip = QLabel("勾选要导出的图片（每张保存「带马赛克」与「不带马赛克无ComfyUI信息」两份）：")
+        self._running = self._stop = False
+        tip = QLabel("仅输出「马赛克」成图。未打码的图片将按原样输出。"
+                     if win.masked_only else "双份导出。「无信息」版本不含黑幕、模糊和马赛克。")
         tip.setObjectName("hint")
         v.addWidget(tip)
 
@@ -1809,8 +2984,10 @@ class BatchExportDialog(QDialog):
         b_all = QPushButton("全选")
         b_ed = QPushButton(f"仅已编辑 ({len(win._edits)})")
         b_un = QPushButton("仅未导出")
+        b_shown = QPushButton("当前筛选")
         b_inv = QPushButton("反选")
-        for b in (b_all, b_ed, b_un, b_inv):
+        self.select_buttons = (b_all, b_ed, b_un, b_shown, b_inv)
+        for b in self.select_buttons:
             b.setObjectName("mini")
             b.setFixedHeight(26)
             row_sel.addWidget(b)
@@ -1818,6 +2995,7 @@ class BatchExportDialog(QDialog):
         b_all.clicked.connect(self._sel_all)
         b_ed.clicked.connect(self._sel_edited)
         b_un.clicked.connect(self._sel_unexported)
+        b_shown.clicked.connect(lambda: self._set_checks(lambda p, _: win._file_rows[p] in win._visible_rows))
         b_inv.clicked.connect(self._sel_invert)
         v.addLayout(row_sel)
 
@@ -1826,7 +3004,7 @@ class BatchExportDialog(QDialog):
         self.lw.setIconSize(QSize(40, 40))
         self.lw.setStyleSheet("QListWidget{border:1px solid #333a43; border-radius:6px;}")
         has_edited = bool(win._edits)
-        for p in win.files:
+        for row, p in enumerate(win.files):
             tags = []
             if p in win._edits:
                 tags.append("已编辑")
@@ -1834,14 +3012,18 @@ class BatchExportDialog(QDialog):
                 tags.append("已导出")
             if not tags:
                 tags.append("未修改")
-            li = QListWidgetItem(QIcon(win._thumb(p)), f"{p.name}   [{' · '.join(tags)}]")
+            li = QListWidgetItem(win.file_list.item(row).icon(), f"{p.name}   [{' · '.join(tags)}]")
+            li.setToolTip(str(p))
             li.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
             checked = (p in win._edits) if has_edited else True
+            if win.search.text().strip() or win.file_filter.currentIndex():
+                checked = row in win._visible_rows
             li.setCheckState(Qt.Checked if checked else Qt.Unchecked)
             li.setData(Qt.UserRole, p)
             li.setSizeHint(QSize(0, 48))
             self.lw.addItem(li)
         self.lw.itemChanged.connect(self._update_summary)
+        win.thumbnail_ready.connect(self._update_thumbnail)
         v.addWidget(self.lw, 1)
 
         # 输出目录
@@ -1885,11 +3067,15 @@ class BatchExportDialog(QDialog):
 
         self._update_summary()
 
+    def _update_thumbnail(self, row: int, icon: QIcon):
+        item = self.lw.item(row)
+        if item is not None:
+            self.lw.blockSignals(True)
+            item.setIcon(icon)
+            self.lw.blockSignals(False)
+
     def _sync_dir_label(self):
-        if self.win.output_root:
-            self.lbl_dir.setText(f"输出到：{self.win.output_root}")
-        else:
-            self.lbl_dir.setText("输出到：各原图同级的「打码」文件夹")
+        self.lbl_dir.setText(self.win.lbl_out.text())
 
     def _pick_dir(self):
         self.win.choose_output()
@@ -1933,73 +3119,100 @@ class BatchExportDialog(QDialog):
             import os
             os.startfile(str(self._done_dir))
 
+    def reject(self):
+        if self._running:
+            self._stop = True
+            self.b_cancel.setText("正在收尾…")
+            self.b_cancel.setEnabled(False)
+        else:
+            super().reject()
+
     def _run_export(self):
         targets = self._selected_paths()
-        if not targets:
+        if not targets or self._running:
             return
+        self._running = True
+        for b in self.select_buttons:
+            b.setEnabled(False)
         self.b_go.setEnabled(False)
-        self.b_cancel.setEnabled(False)
+        self.b_cancel.setText("停止导出")
         self.b_dir.setEnabled(False)
         self.lw.setEnabled(False)
         self.prog.setRange(0, len(targets))
         self.prog.setValue(0)
         self.prog.show()
 
-        ok, errs, last_dir = self.win.export_batch_paths(
-            targets,
-            on_progress=lambda i, name: (
-                self.prog.setValue(i),
-                self.lbl_sum.setText(f"正在导出 ({i}/{len(targets)})：{name}"),
-                QApplication.processEvents(),
-            ),
-        )
-        self.prog.setValue(len(targets))
+        def progress(i, name):
+            self.prog.setValue(i)
+            self.lbl_sum.setText(f"已处理 {i}/{len(targets)}  {name}")
+
+        try:
+            ok, errs, last_dir = self.win.export_batch_paths(targets, progress, lambda: self._stop)
+        finally:
+            self._running = False
+            self.b_cancel.setEnabled(True)
         self._done_dir = last_dir
         self.b_cancel.setEnabled(True)
         self.b_cancel.setText("完成")
         self.b_go.hide()
         if last_dir:
             self.b_open.show()
-        if errs:
-            self.lbl_sum.setText(f"导出完成：成功 {ok} 张，失败 {len(errs)} 张")
-            QMessageBox.warning(self, APP_NAME, "部分图片导出失败：\n" + "\n".join(errs[:10]))
+        skipped = len(targets) - ok - len(errs)
+        if skipped or errs:
+            self.lbl_sum.setText(f"已导出 {ok} 张，失败 {len(errs)} 张，未开始 {skipped} 张")
         else:
-            self.lbl_sum.setText(f"全部完成：已导出 {ok} 张（共 {ok * 2} 个文件）")
+            self.lbl_sum.setText(f"全部完成，已导出 {ok} 张（共 {ok if self.win.masked_only else ok*2} 个文件）")
+        if errs:
+            QMessageBox.warning(self, APP_NAME, "部分图片导出失败：\n" + "\n".join(errs[:10]))
 
 
 # --------------------------------------------------------------------- 主窗口
 
 class MainWindow(QMainWindow):
-    _bg_export_error = Signal(str)
-    _bg_export_done = Signal(str, str)
+    _bg_export_done = Signal(object)
+    thumbnail_ready = Signal(int, QIcon)
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME}  ·  打码 / 嵌字 / 双输出")
+        self.setWindowTitle(WINDOW_TITLE)
         self.resize(1360, 880)
         self.setMinimumSize(1080, 700)
         self.setAcceptDrops(True)
 
+        self._export_workers = min(4, max(2, os.cpu_count() or 2))
         self._export_pool = ThreadPoolExecutor(
-            max_workers=min(6, max(2, os.cpu_count() or 2)),
+            max_workers=self._export_workers,
             thread_name_prefix="mosaic_exp",
         )
-        self._bg_futures: list[Future] = []
-        self._bg_export_error.connect(lambda msg: QMessageBox.critical(self, APP_NAME, f"后台导出失败：\n{msg}"))
-        self._bg_export_done.connect(self._on_bg_export_done)
+        self._bg_futures: dict[Future, tuple[Path, tuple | None]] = {}
+        self._bg_export_done.connect(self._on_bg_export_done, Qt.QueuedConnection)
 
         self.files: list[Path] = []
+        self._file_rows: dict[Path, int] = {}
+        self._visible_rows = set()
         self.index = -1
         self._cur_dir: Path | None = None
         self._sibling_dirs: list[Path] = []
         self.output_root: Path | None = None
         self._last_open_dir: str = ""
+        self.word_favorites: set[str] = set()
         self._loading_settings = False
         self._edits: dict[Path, tuple] = {}
+        self._empty_history: dict[Path, tuple] = {}
         self._exported: set[Path] = set()
-        self._thumbs: dict[Path, QPixmap] = {}
+        self._export_states: dict[Path, tuple | None] = {}
+        self._output_names: dict[Path, str] = {}
+        self._source_stamps = {}
+        self._draft_path = None
+        self._draft_keys = {}
+        self._copied = None
+        self._last_paint_tool = "brush"
+        self._focus_view = False
+        self._thumb_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mosaic_thumb")
+        self._thumb_pending: dict[Future, tuple[int, int]] = {}
         self._thumb_gen = 0
-        self._thumb_queue: list[tuple[int, Path]] = []
+        self._folder_request = None
+        self._thumb_queue: deque[tuple[int, Path]] = deque()
         self._thumb_timer = QTimer(self)
         self._thumb_timer.setInterval(15)
         self._thumb_timer.timeout.connect(self._pump_thumbs)
@@ -2013,8 +3226,10 @@ class MainWindow(QMainWindow):
         self._save_timer.timeout.connect(self._save_settings)
 
         self.canvas = Canvas(self)
+        self.canvas.edited.connect(self._on_canvas_edited)
         self.canvas.message.connect(self._status)
         self.canvas.text_selected.connect(self._on_text_selected)
+        self.canvas.accent_changed.connect(self._sync_accent_panel)
         self.canvas.text_edit_requested.connect(self._open_inline_editor)
         self.canvas.text_new_requested.connect(self._new_text_at)
         self.canvas.brush_changed.connect(self._on_brush_changed)
@@ -2025,6 +3240,7 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(False)
         self._build_inline_editor()
         self._load_settings()
+        self._sync_output_labels()
 
     # ---------------------------------------------------------------- 内联编辑
 
@@ -2042,11 +3258,13 @@ class MainWindow(QMainWindow):
 
     def _new_text_at(self, sp):
         """双击空白处：新建文字并立即就地输入。"""
+        self._close_editor_on_view_change()
+        before = self.canvas._state()
         item = self.canvas.add_text_at(sp)
         if item is None:
             return
         self.b_text.setChecked(True)
-        self._open_inline_editor(item)
+        self._open_inline_editor(item, before)
         self._status("新建文字：直接打字，Enter 完成，Esc 放弃")
 
     def _new_text_center(self):
@@ -2059,7 +3277,7 @@ class MainWindow(QMainWindow):
         sp = self.canvas.mapToScene(self.canvas.viewport().rect().center())
         self._new_text_at(sp)
 
-    def _open_inline_editor(self, item):
+    def _open_inline_editor(self, item, before=None):
         """双击文字后就地弹出编辑框，边打边看效果。"""
         if item is None:
             return
@@ -2068,7 +3286,7 @@ class MainWindow(QMainWindow):
         self.b_text.setChecked(True)
         self.canvas.set_tool("text")
         item.setSelected(True)
-        self.canvas.snapshot()
+        self._inline_before = self.canvas._state() if before is None else before
         self._editing = item
         self._edit_before = item.text
         self.inline_edit.blockSignals(True)
@@ -2093,6 +3311,9 @@ class MainWindow(QMainWindow):
         if self._editing is not None:
             self._editing.set_text(self.inline_edit.toPlainText())
             self.canvas.notify_text_changed(self._editing)
+            self._sync_scale_spins(self._editing)
+            self._sync_chars_spin(self._editing)
+            self._sync_accent_panel(self._editing)
             self._update_layer_names()
 
     def _close_editor_on_view_change(self):
@@ -2117,6 +3338,9 @@ class MainWindow(QMainWindow):
             return
         text = self.inline_edit.toPlainText()
         self._editing = None
+        if not cancel and text != self._edit_before and (text.strip() or self._edit_before):
+            self.canvas.snapshot(self._inline_before)
+        self._inline_before = None
         if cancel:
             item.set_text(self._edit_before)
             if self._edit_before.strip() == "":
@@ -2124,11 +3348,21 @@ class MainWindow(QMainWindow):
             else:
                 self.canvas.notify_text_changed(item)
         else:
+            was_new = (self._edit_before == "")
             item.set_text(text)
             if text.strip() == "":
                 self._drop_text(item)
+                if self._edit_before:
+                    self.canvas.mark_edited()
             else:
+                if was_new and not item.fit_box:
+                    # 新建的文字默认进入「拖框重排」模式：拖手柄 = 拉方框，文字自动换行/换列，字号保持不变
+                    item.set_fit_box(True)
                 self.canvas.notify_text_changed(item)
+        if item in self.canvas.texts:
+            self._sync_style_panel(item)
+        if cancel or text == self._edit_before:
+            self._save_current_edit()
         self.inline_edit.hide()
         self.canvas.setFocus()
 
@@ -2154,27 +3388,39 @@ class MainWindow(QMainWindow):
         bar.setMovable(False)
         self.addToolBar(bar)
 
-        def act(text, slot, tip="", checkable=False):
+        def act(text, slot, tip="", checkable=False, icon=None):
             b = QToolButton()
             b.setText(text)
             b.setToolTip(tip or text)
-            b.clicked.connect(slot)
+            if icon:
+                b.setIcon(ui.icon(icon))
+                b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if text else Qt.ToolButtonIconOnly)
+            if slot:
+                b.clicked.connect(slot)
             if checkable:
                 b.setCheckable(True)
             bar.addWidget(b)
             return b
 
-        act("打开图片", self.open_files, "打开图片  Ctrl+O")
-        act("打开文件夹", self.open_folder, "打开整个文件夹")
+        act("图片", self.open_files, "打开图片  Ctrl+O", icon="image")
+        act("文件夹", self.open_folder, "打开整个文件夹", icon="folder")
+        self.draft_menu = QMenu(self)
+        self.draft_open = self.draft_menu.addAction("打开草稿     Ctrl+Alt+O", self.open_draft)
+        self.draft_save = self.draft_menu.addAction("保存草稿     Ctrl+Alt+S", self.save_draft)
+        self.draft_as = self.draft_menu.addAction("草稿另存为…", lambda: self.save_draft(True))
+        b_draft = act("草稿 ▾", None, "保存与恢复可编辑的整组图片", icon="draft")
+        b_draft.setPopupMode(QToolButton.InstantPopup)
+        b_draft.setMenu(self.draft_menu)
         bar.addSeparator()
-        act("‹ 上一张", self.prev_image, "上一张  ←")
-        act("下一张 ›", self.next_image, "下一张  →")
+        self.btn_prev = act("‹ 上张", self.prev_image, "上一张  ← 或 Page Up")
+        self.btn_next = act("下张 ›", self.next_image, "下一张  → 或 Page Down")
         bar.addSeparator()
-        act("适应窗口", self.canvas.fit, "适应窗口  0")
+        act("适应", self.canvas.fit, "适应窗口  0", icon="fit")
         act("100%", self.canvas.zoom_100, "实际像素  Ctrl+0")
+        self.b_focus = act("", self._toggle_focus_view, "专注画布，F11 显示或隐藏侧栏", True, "focus")
         bar.addSeparator()
-        act("撤销", self.canvas.undo, "撤销  Ctrl+Z")
-        act("重做", self.canvas.redo, "重做  Ctrl+Shift+Z")
+        act("撤销", self.canvas.undo, "撤销  Ctrl+Z", icon="undo")
+        act("重做", self.canvas.redo, "重做  Ctrl+Shift+Z", icon="redo")
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -2193,13 +3439,17 @@ class MainWindow(QMainWindow):
 
         # 左侧：同级文件夹快切 + 文件列表
         self.file_list = QListWidget()
+        self.file_list.setObjectName("files")
+        self.file_list.setUniformItemSizes(True)
+        self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.file_list.setIconSize(QSize(54, 54))
         self.file_list.setMinimumWidth(190)
         self.file_list.setMaximumWidth(260)
         self.file_list.currentRowChanged.connect(self._on_row_changed)
 
         left = QWidget()
-        left.setStyleSheet("QWidget{background:#1e2228;}")
+        left.setObjectName("library")
+        left.setStyleSheet("QWidget#library{background:#1e2228;}")
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
         ll.setSpacing(0)
@@ -2255,12 +3505,33 @@ class MainWindow(QMainWindow):
         self.lbl_files_head.setObjectName("sectionTitle")
         self.lbl_files_head.setContentsMargins(14, 9, 10, 5)
         ll.addWidget(self.lbl_files_head)
+        filters = QHBoxLayout()
+        filters.setContentsMargins(9, 2, 9, 6)
+        filters.setSpacing(5)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索文件名")
+        self.search.setClearButtonEnabled(True)
+        self.search.setToolTip("按文件名筛选  Ctrl+F")
+        self.search.setMinimumWidth(0)
+        self.file_filter = QComboBox()
+        self.file_filter.addItems(["全部", "待导出", "已导出", "未编辑"])
+        self.file_filter.setFixedWidth(87)
+        self.file_filter.setToolTip("待导出只显示有改动且尚未导出的图片")
+        filters.addWidget(self.search, 1)
+        filters.addWidget(self.file_filter)
+        self.search.textChanged.connect(self._filter_files)
+        self.file_filter.currentIndexChanged.connect(self._filter_files)
+        ll.addLayout(filters)
         ll.addWidget(self.file_list, 1)
-        left.setFixedWidth(236)
+        left.setFixedWidth(LEFT_PANEL_W)
 
         # 右侧属性面板
         right = self._build_panel()
-        right.setFixedWidth(316)
+        right.setFixedWidth(RIGHT_PANEL_W)
+
+        # 面板宽度已固定：横向策略也设为 Fixed，避免 QSplitter 按 sizeHint 多分槽位
+        left.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        right.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
 
         split = QSplitter(Qt.Horizontal)
         split.addWidget(left)
@@ -2270,13 +3541,45 @@ class MainWindow(QMainWindow):
         split.setStretchFactor(1, 1)
         split.setStretchFactor(2, 0)
         split.setHandleWidth(1)
+        split.setChildrenCollapsible(False)
+        for i in range(1, split.count()):
+            split.handle(i).setEnabled(False)   # 两侧面板宽度固定，禁用拖动分隔条防止拖出空槽
+        self.split = split
+        self.left_panel, self.right_panel = left, right
         self.setCentralWidget(split)
+        self._fit_split()
 
         # 空状态提示
-        self.empty = QLabel("把图片或文件夹拖到这里\n\n或者点左上角「打开图片」", self.canvas)
-        self.empty.setAlignment(Qt.AlignCenter)
-        self.empty.setStyleSheet("color:#5a6370; font-size:14px; background:transparent;")
-        self.empty.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.empty = QFrame(self.canvas)
+        self.empty.setObjectName("start")
+        welcome = QVBoxLayout(self.empty)
+        welcome.setSpacing(14)
+        welcome.addStretch()
+        brand = QLabel()
+        brand.setPixmap(ui.icon("logo").pixmap(QSize(56, 56)))
+        welcome.addWidget(brand, 0, Qt.AlignCenter)
+        title = QLabel("打码工坊")
+        title.setObjectName("startTitle")
+        welcome.addWidget(title, 0, Qt.AlignCenter)
+        info = QLabel("拖入图片或文件夹，开始打码和漫画嵌字")
+        info.setObjectName("startInfo")
+        welcome.addWidget(info, 0, Qt.AlignCenter)
+        start = QHBoxLayout()
+        start.setSpacing(10)
+        start.addStretch()
+        for name, action, role in (("打开图片", self.open_files, "primary"), ("打开文件夹", self.open_folder, "")):
+            b = QPushButton(name)
+            b.setObjectName(role)
+            b.setMinimumSize(112, 36)
+            b.clicked.connect(action)
+            start.addWidget(b)
+        start.addStretch()
+        welcome.addLayout(start)
+        resume = QPushButton("从草稿继续编辑")
+        resume.setObjectName("link")
+        resume.clicked.connect(self.open_draft)
+        welcome.addWidget(resume, 0, Qt.AlignCenter)
+        welcome.addStretch()
         self.empty.hide()
 
         sb = QStatusBar()
@@ -2285,9 +3588,11 @@ class MainWindow(QMainWindow):
         self.lbl_info = QLabel("")
         self.lbl_zoom = QLabel("")
         self.lbl_brush = QLabel("")
+        self.lbl_progress = QLabel("")
+        self.lbl_progress.setObjectName("progress")
         for w in (self.lbl_file, self.lbl_info):
             sb.addWidget(w)
-        for w in (self.lbl_brush, self.lbl_zoom):
+        for w in (self.lbl_progress, self.lbl_brush, self.lbl_zoom):
             sb.addPermanentWidget(w)
 
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
@@ -2299,16 +3604,27 @@ class MainWindow(QMainWindow):
         panel = QFrame()
         panel.setObjectName("panel")
         outer = QVBoxLayout(panel)
-        outer.setContentsMargins(10, 10, 10, 10)
-        outer.setSpacing(8)
+        outer.setContentsMargins(8, 4, 8, 8)
+        outer.setSpacing(6)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setUsesScrollButtons(False)
+        self.tabs.tabBar().setExpanding(True)
+        outer.addWidget(self.tabs, 1)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        inner = QWidget()
-        v = QVBoxLayout(inner)
-        v.setContentsMargins(0, 0, 6, 0)
-        v.setSpacing(9)
+        def page(title):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            inner = QWidget()
+            layout = QVBoxLayout(inner)
+            layout.setContentsMargins(1, 7, 4, 8)
+            layout.setSpacing(10)
+            scroll.setWidget(inner)
+            self.tabs.addTab(scroll, title)
+            return layout
+
+        paint, lettering, layers, output = (page(label) for label in ("打码", "漫画", "图层", "导出"))
 
         # —— 工具
         g_tool = QGroupBox("工具")
@@ -2319,13 +3635,15 @@ class MainWindow(QMainWindow):
         self.b_rect = QPushButton("框选打码")
         self.b_eraser = QPushButton("橡皮擦")
         self.b_text = QPushButton("嵌字")
+        self.b_mask = QPushButton("调整黑幕   V")
+        self.b_mask.setToolTip("拖内部移动，拖方点缩放，拖圆点旋转。选中后可精调角度和羽化。")
         self.b_brush.setToolTip("自由涂抹打码  快捷键 1（按住 ` 键可临时对比原图）")
-        self.b_rect.setToolTip("拖拽矩形快速打码（支持羽化，右键/Esc 取消）  快捷键 R")
+        self.b_rect.setToolTip("拖出矩形打码，按 Alt 可在已有黑幕上再画一块。右键或 Esc 取消。快捷键 R")
         self.b_eraser.setToolTip("局部擦除当前打码层的马赛克（支持羽化）  快捷键 E")
         self.b_text.setToolTip("双击空白新建文字，双击已有文字编辑  快捷键 2")
         self.g_tool = QButtonGroup(self)
         self.g_tool.setExclusive(True)
-        for b in (self.b_brush, self.b_rect, self.b_eraser, self.b_text):
+        for b in (self.b_brush, self.b_rect, self.b_eraser, self.b_text, self.b_mask):
             b.setObjectName("compact")
             b.setCheckable(True)
             b.setMinimumHeight(30)
@@ -2334,12 +3652,86 @@ class MainWindow(QMainWindow):
         gl.addWidget(self.b_brush, 0, 0)
         gl.addWidget(self.b_rect, 0, 1)
         gl.addWidget(self.b_eraser, 1, 0)
-        gl.addWidget(self.b_text, 1, 1)
+        gl.addWidget(self.b_mask, 1, 1)
+        self.b_mask.clicked.connect(lambda: self._set_tool("mask"))
+        self.mask_panel = QWidget()
+        mask_controls = QGridLayout(self.mask_panel)
+        mask_controls.setContentsMargins(0, 2, 0, 0)
+        mask_controls.setSpacing(5)
+        mask_controls.setColumnStretch(1, 1)
+        mask_controls.setColumnStretch(3, 1)
+        self.mask_angle = QSpinBox()
+        self.mask_soft = QSpinBox()
+        self.mask_angle.setRange(-180, 180)
+        self.mask_angle.setSuffix("°")
+        self.mask_soft.setRange(0, 100)
+        self.mask_soft.setSuffix("%")
+        self.mask_soft.setToolTip("单独调整选中黑幕的羽化，不改变下一笔的默认值")
+        for i, (label, spin) in enumerate((("旋转", self.mask_angle), ("羽化", self.mask_soft))):
+            spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            spin.setKeyboardTracking(False)
+            mask_controls.addWidget(QLabel(label), 0, 2*i)
+            mask_controls.addWidget(spin, 0, 2*i+1)
+        self.mask_angle.valueChanged.connect(lambda x: self.canvas.mask_editor.modify(angle=x))
+        self.mask_soft.valueChanged.connect(lambda x: self.canvas.mask_editor.modify(feather=x))
+        reset_mask = QPushButton("还原位置和大小")
+        reset_mask.setObjectName("mini")
+        reset_mask.setToolTip("还原为最初笔迹的位置、尺寸和角度")
+        reset_mask.clicked.connect(lambda: self.canvas.mask_editor.modify(reset=True))
+        remove_mask = QPushButton("删除黑幕")
+        remove_mask.setObjectName("mini")
+        remove_mask.clicked.connect(lambda: self.canvas.mask_editor.modify(remove=True))
+        self.mask_dims = {}
+        for i, (label, field) in enumerate((("宽", "width"), ("高", "height"), ("中心 X", "x"), ("中心 Y", "y"))):
+            box = QSpinBox()
+            box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            box.setRange(1 if i < 2 else -1000000, 1000000)
+            box.setKeyboardTracking(False)
+            box.setToolTip("原图像素，可直接输入数值")
+            box.valueChanged.connect(lambda value, name=field: self.canvas.mask_editor.modify(**{name: value}))
+            row, col = 1 + i // 2, 2 * (i % 2)
+            mask_controls.addWidget(QLabel(label), row, col)
+            mask_controls.addWidget(box, row, col + 1)
+            self.mask_dims[field] = box
+        mask_controls.addWidget(reset_mask, 3, 0, 1, 2)
+        mask_controls.addWidget(remove_mask, 3, 2, 1, 2)
+        gl.addWidget(self.mask_panel, 3, 0, 1, 2)
+        self.mask_panel.hide()
+        self.canvas.mask_selected.connect(self._sync_mask_panel)
         self.b_brush.clicked.connect(lambda: self._set_tool("brush"))
         self.b_rect.clicked.connect(lambda: self._set_tool("rect"))
         self.b_eraser.clicked.connect(lambda: self._set_tool("eraser"))
         self.b_text.clicked.connect(lambda: self._set_tool("text"))
-        v.addWidget(g_tool)
+        paint.addWidget(g_tool)
+
+        self.g_comic = QGroupBox("漫画气泡与装饰")
+        presets = QGridLayout(self.g_comic)
+        presets.setContentsMargins(8, 8, 8, 8)
+        presets.setSpacing(6)
+        presets.addLayout(self._build_manga_controls(), 0, 0, 1, 2)
+        for i, (title, key, tip) in enumerate((
+            ("柔影圆泡", "mist", "半透明圆泡、柔和投影、白边黑字，逐行居中"),
+            ("白底弧尾", "speech", "纯白椭圆对话框，黑字居中。尾巴方向可在文字区切换"),
+            ("粉字爱心", "pink", "带提按变化的竖排粉字和白边。拖小爱心移动，拖白色方点单独缩放。"),
+            ("散落爱心", "trail", "生成一串可分别移动的手绘空心与实心爱心"),
+            ("空心爱心", "outline", "单独添加一颗手绘空心爱心"),
+            ("实心爱心", "solid", "单独添加一颗手绘实心爱心"),
+        )):
+            button = QPushButton(title)
+            button.setObjectName("preset")
+            button.setIcon(ui.icon(key))
+            button.setIconSize(QSize(25, 25))
+            button.setMinimumHeight(38)
+            button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            button.setToolTip(tip)
+            if i >= 2:
+                button.setStyleSheet("QPushButton:enabled {color:#ff9ac6;}")
+            button.clicked.connect(lambda _=False, k=key: self._comic_preset(k))
+            presets.addWidget(button, 1 + i // 2, i % 2)
+        hint = QLabel("选中文字套用样式 · 点空白后可新建")
+        hint.setObjectName("hint")
+        presets.addWidget(hint, 4, 0, 1, 2)
+        lettering.addWidget(self.g_comic)
 
         # —— 打码
         g_mosaic = QGroupBox("打码")
@@ -2351,25 +3743,34 @@ class MainWindow(QMainWindow):
         row_fx.setSpacing(6)
         self.b_pixel = QPushButton("块状马赛克")
         self.b_blur = QPushButton("高斯模糊")
-        for b in (self.b_pixel, self.b_blur):
+        self.b_black = QPushButton("羽化黑幕")
+        self.b_pixel.setToolTip("块状马赛克：整图对齐的像素块  快捷键 B")
+        self.b_blur.setToolTip("高斯模糊：整图柔化模糊  快捷键 F")
+        self.b_black.setToolTip("羽化黑幕：纯黑遮罩打码，边缘按「羽化」% 柔和渐隐（推荐框选 R + 羽化 60~100%）  快捷键 H")
+        for b in (self.b_pixel, self.b_blur, self.b_black):
+            b.setObjectName("compact")
             b.setCheckable(True)
             b.setMinimumHeight(30)
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)   # 三个按钮平分宽度，不撑宽面板
         self.g_fx = QButtonGroup(self)
         self.g_fx.setExclusive(True)
         self.g_fx.addButton(self.b_pixel)
         self.g_fx.addButton(self.b_blur)
+        self.g_fx.addButton(self.b_black)
         self.b_pixel.setChecked(True)
         self.b_pixel.clicked.connect(lambda: self._set_effect("pixel"))
         self.b_blur.clicked.connect(lambda: self._set_effect("blur"))
-        row_fx.addWidget(self.b_pixel)
-        row_fx.addWidget(self.b_blur)
+        self.b_black.clicked.connect(lambda: self._set_effect("black"))
+        row_fx.addWidget(self.b_pixel, 1)
+        row_fx.addWidget(self.b_blur, 1)
+        row_fx.addWidget(self.b_black, 1)
         ml.addLayout(row_fx)
 
-        self.sl_brush, self.sp_brush = self._slider_row(ml, "笔刷大小", 4, 200, 28, " px")
+        self.sl_brush, self.sp_brush = self._slider_row(ml, "笔刷大小", 4, 300, 28, " px")
         self.sl_block, self.sp_block = self._slider_row(ml, "马赛克块", 3, 64, 12, " px")
         self.sl_blur, self.sp_blur = self._slider_row(ml, "模糊强度", 1, 60, 16, " px")
-        self.sl_feather, self.sp_feather = self._slider_row(ml, "羽化", 0, 100, 0, " %")
-        self.sl_feather.setToolTip("笔刷边缘柔和程度：0% = 硬边，100% = 从中心柔和渐隐")
+        self.sl_feather, self.sp_feather = self._slider_row(ml, "新笔迹羽化", 0, 100, 0, " %")
+        self.sl_feather.setToolTip("笔刷 / 框选边缘柔和程度：0% = 硬边，100% = 从中心柔和渐隐（羽化黑幕建议 60~100%）")
         self.sl_feather.valueChanged.connect(lambda x: (setattr(self.canvas, "feather", x),
                                                         self._schedule_save()))
 
@@ -2391,7 +3792,12 @@ class MainWindow(QMainWindow):
                                                      self.sp_blur.setValue(x)))
         self.sp_blur.valueChanged.connect(lambda x: (setattr(self.canvas, "blur_r", float(x)),
                                                      self.sl_blur.setValue(x)))
-        v.addWidget(g_mosaic)
+        paint.addWidget(g_mosaic)
+        usage = QLabel("R 框选   ·   H 黑幕   ·   V 调整黑幕\n拖动方点缩放，拖动上方圆点旋转。\n按住 Alt 可在已有黑幕上再画一块。")
+        usage.setObjectName("hint")
+        usage.setContentsMargins(7, 3, 4, 6)
+        usage.setWordWrap(True)
+        paint.addWidget(usage)
 
         # —— 图层
         g_layer = QGroupBox("图层（越靠上优先级越高）")
@@ -2404,7 +3810,7 @@ class MainWindow(QMainWindow):
         ly.addWidget(lbl_ly)
         self.layer_list = LayerListWidget()
         self.layer_list.setObjectName("layers")
-        self.layer_list.setFixedHeight(152)
+        self.layer_list.setMinimumHeight(240)
         self.layer_list.setToolTip("拖拽行可调整上下层级；勾选控制显示/隐藏；点打码层可切换当前绘制目标")
         self.layer_list.itemChanged.connect(self._on_layer_item_changed)
         self.layer_list.currentRowChanged.connect(self._on_layer_row)
@@ -2422,23 +3828,29 @@ class MainWindow(QMainWindow):
             b.setObjectName("mini")
             b.setMinimumWidth(0)
             b.setFixedHeight(26)
+            # 允许压缩到面板宽度内（否则 4 个按钮会把整个右侧面板撑出横向滚动条）
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             row_ly.addWidget(b, 1)
         self.b_layer_add.clicked.connect(self._add_mosaic_layer)
         self.b_layer_up.clicked.connect(lambda: self._move_layer(-1))
         self.b_layer_down.clicked.connect(lambda: self._move_layer(1))
         self.b_layer_del.clicked.connect(self._delete_current_layer)
         ly.addLayout(row_ly)
-        v.addWidget(g_layer)
+        layers.addWidget(g_layer, 1)
+        self.canvas.layers_resetting.connect(self.layer_list.clear)
         self.canvas.layers_changed.connect(self._refresh_layers)
 
         # —— 文字
         self.g_text = QGroupBox("文字")
         tl = QVBoxLayout(self.g_text)
-        tl.setContentsMargins(10, 8, 10, 10)
+        tl.setContentsMargins(8, 8, 8, 10)
         tl.setSpacing(7)
 
         row_new = QHBoxLayout()
         row_new.setSpacing(6)
+        self.b_text.setText("选取文字")
+        self.b_text.setToolTip("选取、移动、旋转文字或爱心。双击已有文字可修改台词。")
+        row_new.addWidget(self.b_text)
         self.b_new_text = QPushButton("＋ 新建文字")
         self.b_new_text.setMinimumHeight(30)
         self.b_new_text.setToolTip("新建一个文字（也可以直接在画布空白处双击）")
@@ -2451,10 +3863,41 @@ class MainWindow(QMainWindow):
         self.txt_content.setFixedHeight(52)
         self.txt_content.textChanged.connect(self._apply_text)
         tl.addWidget(self.txt_content)
+        row_hand = QHBoxLayout()
+        row_hand.setSpacing(5)
+        self.ck_hand = QCheckBox("错落手写")
+        self.ck_ink = QCheckBox("手绘笔触")
+        self.ck_ink.setToolTip("开启错落手写后可用。给笔画加上提按和弧度，部分字与标点使用手绘字形。")
+        self.ck_ink.setEnabled(False)
+        self.ck_accents = QCheckBox("点缀爱心")
+        self.ck_accents.setToolTip("文字旁添加三颗小爱心。点选任一颗即可单独移动、缩放或隐藏。")
+        for check in (self.ck_hand, self.ck_ink, self.ck_accents):
+            check.toggled.connect(self._apply_text)
+            row_hand.addWidget(check)
+        tl.addLayout(row_hand)
+        row_art = QHBoxLayout()
+        row_art.setSpacing(5)
+        self.sp_tilt, self.sp_spacing = QSpinBox(), QSpinBox()
+        self.sp_tilt.setToolTip("错落手写时，每个字向左右倾斜的最大角度")
+        self.sp_spacing.setToolTip("竖排调字间距，横排调行间距。100% 为默认间距。")
+        for name, spin, lo, hi, val, suffix in (
+                ("倾斜", self.sp_tilt, 0, 35, 13, "°"), ("间距", self.sp_spacing, 65, 200, 100, "%")):
+            spin.setRange(lo, hi)
+            spin.setValue(val)
+            spin.setSuffix(suffix)
+            spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            spin.valueChanged.connect(self._apply_text)
+            row_art.addWidget(QLabel(name))
+            row_art.addWidget(spin, 1)
+        self.sp_tilt.setEnabled(False)
+        self.ck_hand.toggled.connect(self.sp_tilt.setEnabled)
+        self.ck_hand.toggled.connect(self.ck_ink.setEnabled)
+        tl.addLayout(row_art)
+        tl.addWidget(self._build_accent_panel())
 
         # 排版方向 + 加粗
         row_dir = QHBoxLayout()
-        row_dir.setSpacing(6)
+        row_dir.setSpacing(4)
         row_dir.addWidget(QLabel("排版"))
         self.b_h = QPushButton("横排")
         self.b_v = QPushButton("竖排")
@@ -2488,23 +3931,35 @@ class MainWindow(QMainWindow):
         self.cb_font.view().setMinimumWidth(230)
         self.cb_font.setMaxVisibleItems(18)
         self.cb_font.setCurrentFont(QFont("SimHei"))
-        self.cb_font.setToolTip("点击展开系统全部字体（带实时字形预览）；下方可一键切常用字体")
-        self.cb_font.currentFontChanged.connect(lambda _f: self._apply_text())
+        self.cb_font.setToolTip("点击展开全部字体（带实时字形预览）；下方可一键切常用字体 / 内置手写字体")
         grid.addWidget(self.cb_font, 0, 1)
 
+        quick_box = QVBoxLayout()
+        quick_box.setSpacing(4)
         quick = QHBoxLayout()
         quick.setSpacing(4)
         for short, fam in (("黑体", "SimHei"), ("雅黑", "Microsoft YaHei"),
                            ("宋体", "SimSun"), ("楷体", "KaiTi"), ("等线", "DengXian")):
-            b = QPushButton(short)
-            b.setObjectName("mini")
-            b.setFixedHeight(23)
-            b.setStyleSheet(f"QPushButton{{padding:1px 6px; font-family:'{fam}';}}")
-            b.setToolTip(f"切换为 {fam}")
-            b.clicked.connect(lambda _=False, f=fam: self.cb_font.setCurrentFont(QFont(f)))
-            quick.addWidget(b)
+            quick.addWidget(self._font_quick_btn(short, fam))
         quick.addStretch(1)
-        grid.addLayout(quick, 1, 0, 1, 2)
+        quick_box.addLayout(quick)
+
+        # 内置手写 / 卡通字体（fonts/ 目录，SIL OFL 许可）+ 一键「粉字白边」可爱风
+        bundled = load_bundled_fonts()
+        if bundled:
+            quick2 = QHBoxLayout()
+            quick2.setSpacing(4)
+            for short, fam in bundled:
+                quick2.addWidget(self._font_quick_btn(short, fam, tip_prefix="内置字体："))
+            b_cute = QPushButton("粉字白边")
+            b_cute.setObjectName("mini")
+            b_cute.setFixedHeight(23)
+            b_cute.setToolTip("一键可爱手写风：手写字体 + 桃粉字 + 白色粗描边 + 不加粗（竖排更出效果）")
+            b_cute.clicked.connect(self._apply_cute_style)
+            quick2.addWidget(b_cute)
+            quick2.addStretch(1)
+            quick_box.addLayout(quick2)
+        grid.addLayout(quick_box, 1, 0, 1, 2)
 
         grid.addWidget(QLabel("字号"), 2, 0)
         self.sp_size = QSpinBox()
@@ -2546,10 +4001,117 @@ class MainWindow(QMainWindow):
         self.b_rot0.clicked.connect(self._reset_rotation)
         row_rot.addWidget(self.b_rot0)
         grid.addLayout(row_rot, 5, 1)
+
+        # —— 拉宽 / 拉长（横纵独立缩放，不再只能等比例）
+        grid.addWidget(QLabel("拉宽"), 6, 0)
+        row_sx = QHBoxLayout()
+        row_sx.setSpacing(4)
+        self.sp_scale_x = QSpinBox()
+        self.sp_scale_x.setRange(int(round(TEXT_SCALE_MIN * 100)), int(round(TEXT_SCALE_MAX * 100)))
+        self.sp_scale_x.setValue(100)
+        self.sp_scale_x.setSingleStep(5)
+        self.sp_scale_x.setSuffix(" %")
+        self.sp_scale_x.setToolTip("横向拉伸（拉宽/压窄）：100% = 原比例；也可直接拖文字框左右边手柄")
+        self.sp_scale_x.valueChanged.connect(self._on_scale_spin_changed)
+        row_sx.addWidget(self.sp_scale_x, 1)
+        self.b_scale0 = QPushButton("还原")
+        self.b_scale0.setObjectName("mini")
+        self.b_scale0.setFixedWidth(46)
+        self.b_scale0.setFixedHeight(26)
+        self.b_scale0.setToolTip("把拉宽、拉长都恢复为 100%（原比例；方框模式下把方框恢复为文字自然大小）")
+        self.b_scale0.clicked.connect(self._reset_scale)
+        row_sx.addWidget(self.b_scale0)
+        grid.addLayout(row_sx, 6, 1)
+
+        grid.addWidget(QLabel("拉长"), 7, 0)
+        self.sp_scale_y = QSpinBox()
+        self.sp_scale_y.setRange(int(round(TEXT_SCALE_MIN * 100)), int(round(TEXT_SCALE_MAX * 100)))
+        self.sp_scale_y.setValue(100)
+        self.sp_scale_y.setSingleStep(5)
+        self.sp_scale_y.setSuffix(" %")
+        self.sp_scale_y.setToolTip("纵向拉伸（拉长/压扁）：100% = 原比例；也可直接拖文字框上下边手柄")
+        self.sp_scale_y.valueChanged.connect(self._on_scale_spin_changed)
+        grid.addWidget(self.sp_scale_y, 7, 1)
+
+        # —— 拖框重排（自动换行）：拖边/角手柄拉方框，只重排换行，字号保持不变
+        row_fit = QHBoxLayout()
+        row_fit.setSpacing(6)
+        self.b_fit_box = QCheckBox("拖框重排（自动换行）")
+        self.b_fit_box.setToolTip("勾选后拖边/角手柄是在拉方框（自动换行），不是拉伸字形，也不改字号：\n"
+                                  "· 横排看框宽、竖排看框高：框拉宽/拉高后，原本折到下一行/列的字自动流回上一行/列\n"
+                                  "· 字号始终等于上面「字号」的数值，不自动放大或缩小（放不下就继续折行）\n"
+                                  "· 新建文字默认开启；改字 / 改字号 / 换行 / 换气泡后文字自动重排，字号不变\n"
+                                  "· 想拉伸字形（拉宽/拉长）请取消勾选后用「拉宽」「拉长」或拖手柄")
+        self.b_fit_box.setEnabled(False)
+        self.b_fit_box.toggled.connect(self._toggle_fit_box)
+        row_fit.addWidget(self.b_fit_box)
+        row_fit.addStretch(1)
+        grid.addLayout(row_fit, 8, 0, 1, 2)
         tl.addLayout(grid)
 
         tl.addWidget(self._mini_label("字色"))
         self._color_swatches(tl, "color", TEXT_COLORS, stroke=True)
+
+        # —— 彩色字（渐变 / 彩虹 / 逐字多色）
+        row_fill = QHBoxLayout()
+        row_fill.setSpacing(6)
+        lbl_fill = QLabel("彩色字")
+        lbl_fill.setObjectName("hint")
+        row_fill.addWidget(lbl_fill)
+        self.cb_fill = QComboBox()
+        self.cb_fill.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.cb_fill.setMinimumWidth(0)
+        for label, key in FILL_MODES:
+            self.cb_fill.addItem(label, key)
+        self.cb_fill.setToolTip("纯色 = 用上面的字色；双色渐变 = 字色→渐变色；彩虹渐变；逐字多色循环")
+        self.cb_fill.currentIndexChanged.connect(self._apply_text)
+        row_fill.addWidget(self.cb_fill, 1)
+        tl.addLayout(row_fill)
+
+        row_g2 = QHBoxLayout()
+        row_g2.setSpacing(5)
+        lbl_g2 = QLabel("渐变色")
+        lbl_g2.setObjectName("hint")
+        row_g2.addWidget(lbl_g2)
+        self._color_swatches(row_g2, "color2", GRAD_COLORS)
+        tl.addLayout(row_g2)
+
+        # —— 彩色爱心（矢量心形，任意字体/emoji 都能上色）
+        tl.addWidget(self._mini_label("彩色爱心"))
+        row_h = QHBoxLayout()
+        row_h.setSpacing(6)
+        self.cb_heart_style = QComboBox()
+        self.cb_heart_style.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.cb_heart_style.setMinimumWidth(0)
+        for label, key in HEART_STYLES:
+            self.cb_heart_style.addItem(label, key)
+        self.cb_heart_style.setToolTip("选择「手绘」后，♡ 画空心，♥ 画实心。大小、心色和白边均可调整。")
+        self.cb_heart_style.currentIndexChanged.connect(self._apply_text)
+        row_h.addWidget(self.cb_heart_style, 1)
+        self.sp_heart_size = QSpinBox()
+        self.sp_heart_size.setRange(40, 250)
+        self.sp_heart_size.setValue(100)
+        self.sp_heart_size.setSingleStep(10)
+        self.sp_heart_size.setSuffix(" %")
+        self.sp_heart_size.setFixedWidth(64)
+        self.sp_heart_size.setToolTip("整段文字中所有爱心的基础大小。只改一颗时，请在画布上选中小爱心。")
+        self.sp_heart_size.valueChanged.connect(self._apply_text)
+        row_h.addWidget(self.sp_heart_size)
+        self.b_heart_end = QPushButton("末尾❤")
+        self.b_heart_end.setObjectName("mini")
+        self.b_heart_end.setCheckable(True)
+        self.b_heart_end.setFixedHeight(26)
+        self.b_heart_end.setToolTip("在文字末尾自动追加一个彩色爱心（横排/竖排都会跟着走，不修改文字内容）")
+        self.b_heart_end.toggled.connect(lambda _=False: self._apply_text())
+        row_h.addWidget(self.b_heart_end)
+        tl.addLayout(row_h)
+
+        self.b_heart_ins = QPushButton("♥")
+        self.b_heart_ins.setFixedSize(26, 20)
+        self.b_heart_ins.setStyleSheet("QPushButton{padding:0px; font-size:12px;}")
+        self.b_heart_ins.setToolTip("在文字里插入爱心符号（粘贴/输入 ♥ ❤ ♡ 💕 等也会渲染成彩色爱心）")
+        self.b_heart_ins.clicked.connect(self._insert_heart)
+        self._color_swatches(tl, "heart_color", HEART_COLORS, tail=self.b_heart_ins)
 
         row_bub = QHBoxLayout()
         row_bub.setSpacing(6)
@@ -2572,19 +4134,31 @@ class MainWindow(QMainWindow):
         tl.addWidget(self._mini_label("气泡色"))
         self._color_swatches(tl, "bubble_fill", BUBBLE_COLORS)
 
-        self.lbl_text_tip = QLabel("嵌套文字：双击空白处新建并就地打字；单击空白只取消选中；双击已有文字直接改")
+        self.lbl_text_tip = QLabel("嵌套文字：双击空白处新建并就地打字；单击空白只取消选中；双击已有文字直接改\n"
+                                   "手写字体：字体下方第二行「手写 / 悠哉 / 快乐」快捷切换；「粉字白边」一键套用桃粉字+白描边\n"
+                                   "彩色字：字色色块 / 自定义取色 / 彩色字渐变；彩色爱心：输入 ♥♡❤💕 或勾「末尾❤」\n"
+                                   "拖框重排：新建文字默认开启——拖边/角手柄拉方框，只改换行/换列，字号始终不变\n"
+                                   "拉宽/拉长（拉伸字形）：取消勾选「拖框重排」后，用数字框或拖手柄自由拉伸（Shift 等比）")
         self.lbl_text_tip.setObjectName("hint")
         self.lbl_text_tip.setWordWrap(True)
         tl.addWidget(self.lbl_text_tip)
 
-        v.addWidget(self.g_text)
+        lettering.addWidget(self.g_text)
 
         # —— 导出
         g_out = QGroupBox("导出")
         ol = QVBoxLayout(g_out)
         ol.setContentsMargins(10, 8, 10, 10)
         ol.setSpacing(8)
-        self.lbl_out = QLabel("输出到：原图同级的「打码」文件夹")
+        self.export_mode = QComboBox()
+        self.export_mode.addItems(["双份 · 马赛克和无信息", "仅马赛克成图"])
+        self.export_mode.currentIndexChanged.connect(self._change_export_mode)
+        ol.addWidget(self.export_mode)
+        self.export_note = QLabel("「无信息」保留文字和气泡，但不含黑幕、模糊和马赛克。")
+        self.export_note.setObjectName("exportNote")
+        self.export_note.setWordWrap(True)
+        ol.addWidget(self.export_note)
+        self.lbl_out = QLabel(f"输出到：原图同级「打码」（{MOSAIC_SUBDIR}/ · {CLEAN_SUBDIR}/）")
         self.lbl_out.setObjectName("hint")
         self.lbl_out.setWordWrap(True)
         ol.addWidget(self.lbl_out)
@@ -2615,16 +4189,47 @@ class MainWindow(QMainWindow):
         self.lbl_count = QLabel("")
         self.lbl_count.setObjectName("hint")
         ol.addWidget(self.lbl_count)
-        v.addWidget(g_out)
-
-        v.addStretch(1)
+        output.addWidget(g_out)
+        g_drafts = QGroupBox("可编辑草稿")
+        dl = QVBoxLayout(g_drafts)
+        self.draft_note = QLabel("保留本组每张图片的图层和编辑参数。草稿需要配合原图使用。")
+        self.draft_note.setObjectName("hint")
+        self.draft_note.setWordWrap(True)
+        dl.addWidget(self.draft_note)
+        for name, action in (("保存整组草稿", self.save_draft), ("打开草稿", self.open_draft)):
+            b = QPushButton(name)
+            b.clicked.connect(action)
+            dl.addWidget(b)
+        output.addWidget(g_drafts)
+        for layout in (paint, lettering, output):
+            layout.addStretch(1)
+        quick = QHBoxLayout()
+        quick.setSpacing(4)
+        self.quick_buttons = []
+        for title, tooltip, fn in (
+                ("复制", "复制整段文字及其点缀、独立爱心或黑幕  Ctrl+C", self.copy_object),
+                ("粘贴", "添加到当前图片，可跨图粘贴  Ctrl+V", self.paste_object),
+                ("居中", "把选中的对象移至图像中心", self.center_object),
+                ("删除", "只删除选中的对象  Delete", self.delete_object)):
+            b = QPushButton(title)
+            b.setToolTip(tooltip)
+            b.setObjectName("quick")
+            b.clicked.connect(fn)
+            quick.addWidget(b, 1)
+            self.quick_buttons.append(b)
+        outer.addLayout(quick)
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.canvas.scene().selectionChanged.connect(self._sync_quick)
+        self.canvas.mask_selected.connect(self._sync_quick)
         # 防止滚动右侧面板时误触未聚焦的下拉框/数字框/滑块
         for cls in (QComboBox, QSpinBox, QSlider):
-            for w in inner.findChildren(cls):
+            for w in panel.findChildren(cls):
                 w.setFocusPolicy(Qt.StrongFocus)
                 w.installEventFilter(self._wheel_guard)
-        scroll.setWidget(inner)
-        outer.addWidget(scroll, 1)
+        for w in panel.findChildren(QSpinBox):
+            w.setKeyboardTracking(False)
+        # 注册内置字体时 QFontComboBox 可能主动发信号，等所有文字控件建好再连接。
+        self.cb_font.currentFontChanged.connect(lambda _f: self._apply_text())
         return panel
 
     def _slider_row(self, layout, label, lo, hi, val, suffix):
@@ -2658,6 +4263,15 @@ class MainWindow(QMainWindow):
             return s
 
         sc("Ctrl+O", self.open_files, typing_ok=True)
+        sc("Ctrl+Alt+O", self.open_draft, typing_ok=True)
+        sc("Ctrl+Alt+S", self.save_draft, typing_ok=True)
+        sc("Ctrl+F", self._focus_search, typing_ok=True)
+        sc("F11", self._toggle_focus_view, typing_ok=True)
+        sc("Ctrl+C", self.copy_object)
+        sc("Ctrl+V", self.paste_object)
+        sc("Ctrl+D", self.duplicate_object)
+        sc("PgUp", self.prev_image)
+        sc("PgDown", self.next_image)
         sc("Ctrl+S", self.export_current, typing_ok=True)
         sc("Ctrl+Shift+S", self.open_batch_export, typing_ok=True)
         sc("Ctrl+Z", self.canvas.undo)
@@ -2667,14 +4281,16 @@ class MainWindow(QMainWindow):
         sc("Ctrl+0", self.canvas.zoom_100, typing_ok=True)
         sc("1", lambda: self._set_tool("brush", True))
         sc("R", lambda: self._set_tool("rect", True))
+        sc("V", lambda: self._set_tool("mask", True))
         sc("E", lambda: self._set_tool("eraser", True))
         sc("2", lambda: self._set_tool("text", True))
         sc("B", lambda: self._set_effect("pixel"))
         sc("F", lambda: self._set_effect("blur"))
+        sc("H", lambda: self._set_effect("black"))
         sc("[", lambda: self._nudge_brush(-3))
         sc("]", lambda: self._nudge_brush(3))
-        sc("Left", self.prev_image)
-        sc("Right", self.next_image)
+        sc("Left", lambda: self._nudge_or_switch(-1))
+        sc("Right", lambda: self._nudge_or_switch(1))
         sc("Ctrl+Up", self.prev_folder)
         sc("Ctrl+Down", self.next_folder)
 
@@ -2686,13 +4302,195 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- 交互
 
     def _set_controls_enabled(self, on: bool):
-        for w in (self.b_brush, self.b_rect, self.b_eraser, self.b_text,
-                  self.b_pixel, self.b_blur,
+        for w in (self.b_brush, self.b_rect, self.b_eraser, self.b_text, self.b_mask,
+                  self.b_pixel, self.b_blur, self.b_black,
                   self.sl_brush, self.sp_brush, self.sl_block, self.sp_block,
                   self.sl_blur, self.sp_blur, self.sl_feather, self.sp_feather,
                   self.b_layer_add, self.b_layer_up, self.b_layer_down, self.b_layer_del,
-                  self.btn_batch, self.btn_export):
+                  self.btn_batch, self.btn_export, self.g_comic):
             w.setEnabled(on)
+        self.draft_save.setEnabled(on)
+        self.draft_as.setEnabled(on)
+        self.g_text.setEnabled(on)
+        self.btn_prev.setEnabled(on)
+        self.btn_next.setEnabled(on)
+        self._sync_quick()
+
+    def _toggle_focus_view(self):
+        self._focus_view = not self._focus_view
+        self.b_focus.setChecked(self._focus_view)
+        self.left_panel.setVisible(not self._focus_view)
+        self.right_panel.setVisible(not self._focus_view)
+        self._fit_split()
+        self.empty.setGeometry(self.canvas.rect())
+        self.canvas.setFocus()
+        if self._focus_view:
+            self._status("按 F11 恢复两侧面板")
+
+    def _focus_search(self):
+        if self._focus_view:
+            self._toggle_focus_view()
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _tab_changed(self, page):
+        if page == 0 and self.canvas.tool == "text":
+            self._set_tool(self._last_paint_tool)
+        elif page == 1 and self.canvas.tool != "text":
+            self._set_tool("text")
+
+    def _sync_quick(self, *_):
+        c = self.canvas
+        lettering = bool(c.scene().selectedItems())
+        if not lettering:
+            self._sync_manga_panel(None)
+            self.accent_panel.hide()
+            self._show_accent_actions(False)
+        selected = bool(c.mask_editor.selected or lettering)
+        self.txt_content.setReadOnly(not lettering)
+        self.txt_content.setPlaceholderText("输入要嵌的文字…" if lettering else "先新建文字或选择画布上的文字")
+        if not lettering and self.txt_content.toPlainText():
+            self.txt_content.blockSignals(True)
+            self.txt_content.clear()
+            self.txt_content.blockSignals(False)
+        for i, b in enumerate(self.quick_buttons):
+            b.setEnabled(bool(self._copied and c.base_img is not None) if i == 1 else selected)
+
+    def _capture_object(self):
+        c = self.canvas
+        c.mask_editor.finish()
+        if c.mask_editor.selected:
+            return c.src_path, c.base_img.size, "mask", c.mask_editor.selected.copy()
+        items = [t for t in reversed(c.layer_stack()) if isinstance(t, StrokeTextItem) and t.isSelected()]
+        if items:
+            return c.src_path, c.base_img.size, "text", [(t.to_dict(), t._scene_center()) for t in items]
+        self._status("先选择文字、爱心或黑幕")
+
+    def copy_object(self):
+        captured = self._capture_object()
+        if captured:
+            self._copied = captured
+            self._sync_quick()
+            self._status("已复制，可切换图片后按 Ctrl+V 粘贴")
+
+    def duplicate_object(self):
+        captured = self._capture_object()
+        if captured:
+            self._paste(captured)
+
+    def paste_object(self):
+        if self._copied and self.canvas.base_img is not None:
+            self._paste(self._copied)
+        else:
+            self._status("先在画布上选中对象并按 Ctrl+C")
+
+    def _paste(self, captured):
+        self._close_editor_on_view_change()
+        c = self.canvas
+        c._end_peek()
+        c.mask_editor.finish()
+        origin, (ow, oh), kind, data = captured
+        w, h = c.base_img.size
+        sx, sy = w / ow, h / oh
+        k = min(sx, sy)
+        offset = min(18 / c.zoom_factor(), min(w, h) * .06) if origin == c.src_path else 0
+
+        def position(x, y):
+            x, y = x * sx, y * sy
+            return QPointF(x + (offset if x + offset < w else -offset),
+                           y + (offset if y + offset < h else -offset))
+
+        if kind == "mask":
+            self._set_tool("mask")
+            ml = c.active_mosaic
+            if not ml.item.isVisible():
+                ml = c.add_mosaic_layer()
+            else:
+                c.snapshot()
+            stroke = data.copy()
+            frame = MaskFrame.from_stroke(stroke)
+            at = position(frame.x, frame.y)
+            if k != 1 or sx != sy:
+                # 先把原笔迹移入新图的坐标系，避免小图采样时把旧图右下角的笔迹裁掉。
+                stroke.points = [(x * sx, y * sy) for x, y in stroke.points]
+                stroke.radius = max(1., min(300., k * stroke.radius))
+            stroke.placement = (at.x(), at.y(), max(1., frame.width * sx),
+                                max(1., frame.height * sy), frame.angle)
+            ml.strokes.append(stroke)
+            c.mask_editor.select(ml, len(ml.strokes) - 1)
+            c.mask_editor.changed()
+        else:
+            self._set_tool("text")
+            c.snapshot()
+            c.scene().clearSelection()
+            for props, center in data:
+                style = dict(props)
+                if k != 1:
+                    style["size"] = max(8, min(400, round(style["size"] * k)))
+                    style["stroke_w"] = min(20, style["stroke_w"] * k)
+                    for key in ("box_w", "box_h", "bubble_w", "bubble_pad"):
+                        style[key] *= k
+                item = StrokeTextItem.from_dict(style)
+                item.setPos(position(center.x(), center.y()) - item.transformOriginPoint())
+                item.setZValue(c._next_text_z())
+                item.on_change = c._on_text_geometry_changed
+                c.scene().addItem(item)
+                c.texts.append(item)
+                item.setSelected(True)
+            c.notify_text_changed(item)
+            c.text_selected.emit(c.selected_text())
+        c.setFocus()
+        self._status("已添加副本，拖动可调整位置。Ctrl+Z 撤销。")
+
+    def center_object(self):
+        c = self.canvas
+        if not c.base_img:
+            return
+        w, h = c.base_img.size
+        if c.mask_editor.selected:
+            c.mask_editor.modify(x=w/2, y=h/2)
+        elif c.selected_text():
+            item = c.selected_text()
+            if item.accent_index is not None:
+                center = item._accent_bases[item.accent_index].boundingRect().center()
+                move = item.mapFromScene(QPointF(w/2, h/2)) - center
+                c.modify_accent(dx=move.x(), dy=move.y())
+                c.setFocus()
+                return
+            bounds = QRectF()
+            for t in c.texts:
+                if t.isSelected():
+                    bounds = bounds.united(t.mapRectToScene(t._body))
+            c.move_texts(w/2 - bounds.center().x(), h/2 - bounds.center().y())
+        c.setFocus()
+
+    def delete_object(self):
+        if self.canvas.mask_editor.selected:
+            self.canvas.mask_editor.modify(remove=True)
+        else:
+            self.canvas.delete_selected_text()
+        self.canvas.setFocus()
+
+    def _nudge_or_switch(self, direction):
+        if self.canvas.mask_editor.selected:
+            self.canvas.mask_editor.modify(dx=direction)
+        elif self.canvas.tool == "text" and self.canvas.selected_text():
+            self.canvas.move_texts(direction, 0)
+        elif direction < 0:
+            self.prev_image()
+        else:
+            self.next_image()
+
+    def _sync_mask_panel(self, stroke):
+        self.mask_panel.setVisible(stroke is not None)
+        if stroke:
+            frame = MaskFrame.from_stroke(stroke)
+            values = [(self.mask_angle, frame.angle), (self.mask_soft, stroke.feather)]
+            values.extend((spin, getattr(frame, name)) for name, spin in self.mask_dims.items())
+            for spin, value in values:
+                spin.blockSignals(True)
+                spin.setValue(round(value))
+                spin.blockSignals(False)
 
     def _set_tool(self, tool: str, from_hotkey: bool = False):
         if from_hotkey and self._typing():
@@ -2701,25 +4499,45 @@ class MainWindow(QMainWindow):
         self.b_rect.setChecked(tool == "rect")
         self.b_eraser.setChecked(tool == "eraser")
         self.b_text.setChecked(tool == "text")
+        self.b_mask.setChecked(tool == "mask")
         self.canvas.set_tool(tool)
+        if tool != "text":
+            self._last_paint_tool = tool
+        if not self._in_layer_click:
+            self.tabs.setCurrentIndex(1 if tool == "text" else 0)
         tips = {
+            "mask": "点选黑幕，拖动内部移动，方点缩放，圆点旋转。Shift 等比或吸附 15°，Delete 删除",
             "brush": "笔刷打码：按住左键涂抹（按住 ` 键可临时对比原图）",
             "rect": "框选打码：按住左键拖拽矩形，松手打码（右键/Esc 取消）",
             "eraser": "橡皮擦：局部擦除当前打码层的马赛克（[ / ] 调大小）",
             "text": "嵌字：双击空白处新建文字，双击文字就地修改",
         }
         self._status(tips.get(tool, ""))
-        if tool == "text":
+        if tool in ("text", "mask"):
             # 焦点留给画布，否则双击会被右侧输入框抢走
             self.canvas.setFocus()
 
     def _set_effect(self, effect: str):
+        if self.canvas.tool in ("mask", "text", "eraser"):
+            self._set_tool("rect")
+        self.tabs.setCurrentIndex(0)
+        if effect != "black":
+            self.canvas.mask_editor.clear()
         self.canvas.effect = effect
         self.b_pixel.setChecked(effect == "pixel")
         self.b_blur.setChecked(effect == "blur")
-        self._warm_timer.start()
+        self.b_black.setChecked(effect == "black")
+        soft_note = ""
+        if effect == "black" and int(self.canvas.feather) == 0:
+            # 选「羽化黑幕」时如果羽化还是 0（硬边），默认给 60% 的柔和边缘；想要硬黑块把羽化拉回 0 即可
+            self.sl_feather.setValue(60)
+            soft_note = "（已把羽化调到 60%，拉回 0 就是硬边黑块）"
+        if effect != "black":
+            self._warm_timer.start()
         self._schedule_save()
-        self._status("当前：块状马赛克" if effect == "pixel" else "当前：高斯模糊")
+        self._status({"pixel": "当前：块状马赛克",
+                      "blur": "当前：高斯模糊",
+                      "black": "调「新笔迹羽化」控制黑幕边缘，按 V 调整画好的黑幕" + soft_note}.get(effect, "当前：" + effect))
 
     def _nudge_brush(self, d: int):
         self.canvas.set_brush(self.canvas.brush + d)
@@ -2743,7 +4561,9 @@ class MainWindow(QMainWindow):
     def _layer_label(self, it) -> str:
         if isinstance(it, StrokeTextItem):
             t = it.text.replace("\n", " ").strip()
-            return "T   " + ((t[:12] + "…") if len(t) > 12 else (t or "（空文字）"))
+            if not t:
+                return "T   ❤ 末尾爱心" if getattr(it, "heart_end", False) else "T   （空文字）"
+            return "T   " + ((t[:12] + "…") if len(t) > 12 else t)
         ml = getattr(it, "owner", None)
         name = ml.name if ml is not None else "打码层"
         mark = "  ●绘制" if (ml is not None and ml is self.canvas.active_mosaic) else ""
@@ -2756,10 +4576,15 @@ class MainWindow(QMainWindow):
         lw.clear()
         sel = self.canvas.selected_text()
         target = sel if sel is not None else prev_it
+        stack = self.canvas.layer_stack()
+        if target not in stack:
+            target = None
+        if self.canvas.mask_editor.selected:
+            target = self.canvas.mask_editor.layer.item
         if target is None and self.canvas.active_mosaic is not None:
             target = self.canvas.active_mosaic.item
         cur = -1
-        for i, it in enumerate(self.canvas.layer_stack()):
+        for i, it in enumerate(stack):
             li = QListWidgetItem(self._layer_label(it))
             # ItemIsDragEnabled 允许拖动排序，不加 ItemIsDropEnabled 避免吞并覆盖别的图层
             li.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled)
@@ -2861,18 +4686,121 @@ class MainWindow(QMainWindow):
         if not self._in_layer_click:
             self._refresh_layers()
         if item is None:
+            self._sync_manga_panel(None)
+            self.accent_panel.hide()
+            self.b_fit_box.blockSignals(True)
+            self.b_fit_box.setChecked(False)
+            self.b_fit_box.blockSignals(False)
+            self.b_fit_box.setEnabled(False)
+            self.sp_chars.setEnabled(True)
+            self.sp_chars.setToolTip("")
+            self._set_scale_enabled(True)
             return
-        self.b_text.setChecked(True)
-        self.canvas.set_tool("text")
+        self._set_tool("text")
         self._sync_style_panel(item)
+
+    def _build_accent_panel(self):
+        self.accent_panel = QWidget()
+        rows = QVBoxLayout(self.accent_panel)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(5)
+        top = QHBoxLayout()
+        top.setSpacing(5)
+        self.cb_accent = QComboBox()
+        self.cb_accent.addItems(("整组", "左心", "右心", "下心"))
+        self.cb_accent.setToolTip("按初始位置选择爱心，移出文字框或隐藏后仍可选取。")
+        self.cb_accent.currentIndexChanged.connect(self._choose_accent)
+        top.addWidget(self.cb_accent)
+        self.accent_tip = QLabel("拖小爱心移动，拖白点缩放")
+        self.accent_tip.setObjectName("hint")
+        self.accent_tip.setWordWrap(True)
+        top.addWidget(self.accent_tip, 1)
+        self.lbl_accent_size = QLabel("大小")
+        top.addWidget(self.lbl_accent_size)
+        self.sp_accent_size = QSpinBox()
+        self.sp_accent_size.setRange(0, hearts.MAX_SIZE)
+        self.sp_accent_size.setSuffix("%")
+        self.sp_accent_size.setSpecialValueText("隐藏")
+        self.sp_accent_size.setToolTip("相对这颗心的原始大小，设为 0 隐藏")
+        self.sp_accent_size.valueChanged.connect(lambda v: self.canvas.modify_accent(percent=v))
+        top.addWidget(self.sp_accent_size, 1)
+        self.b_accent_reset = QPushButton("复位")
+        self.b_accent_reset.setObjectName("mini")
+        self.b_accent_reset.setFixedHeight(26)
+        self.b_accent_reset.setToolTip("仅恢复这颗心的默认大小和位置")
+        self.b_accent_reset.clicked.connect(lambda: self.canvas.modify_accent(reset=True))
+        top.addWidget(self.b_accent_reset)
+        rows.addLayout(top)
+        self.accent_offsets = QWidget()
+        offsets = QHBoxLayout(self.accent_offsets)
+        offsets.setContentsMargins(0, 0, 0, 0)
+        offsets.setSpacing(5)
+        self.sp_accent_x, self.sp_accent_y = QSpinBox(), QSpinBox()
+        for axis, spin in (("X", self.sp_accent_x), ("Y", self.sp_accent_y)):
+            spin.setToolTip("相对默认位置的偏移，单位为图片像素。坐标轴随文字旋转。")
+            offsets.addWidget(QLabel(axis))
+            offsets.addWidget(spin, 1)
+        for spin in (self.sp_accent_size, self.sp_accent_x, self.sp_accent_y):
+            spin.setKeyboardTracking(False)
+            spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.sp_accent_x.valueChanged.connect(lambda v: self.canvas.modify_accent(dx=v))
+        self.sp_accent_y.valueChanged.connect(lambda v: self.canvas.modify_accent(dy=v))
+        rows.addWidget(self.accent_offsets)
+        self.accent_panel.hide()
+        return self.accent_panel
+
+    def _choose_accent(self, index):
+        self.canvas.finish_accent()
+        item = self.canvas.selected_text()
+        if not item or not item._accent_paths:
+            return
+        item.accent_index = index - 1 if index > 0 else None
+        item.update()
+        self._sync_accent_panel(item)
+        self.canvas.setFocus()
+
+    def _show_accent_actions(self, active):
+        delete = self.quick_buttons[3]
+        delete.setText("隐藏" if active else "删除")
+        delete.setToolTip("隐藏这颗心，调整大小或点「复位」即可恢复  Delete"
+                          if active else "只删除选中的对象  Delete")
+
+    def _sync_accent_panel(self, item):
+        self._show_accent_actions(bool(item and item.isSelected() and item.accent_index is not None))
+        if not item or not item._accent_paths or not item.isSelected():
+            self.accent_panel.hide()
+            return
+        i = item.accent_index
+        self.accent_tip.setVisible(i is None)
+        for w in (self.lbl_accent_size, self.sp_accent_size, self.b_accent_reset, self.accent_offsets):
+            w.setVisible(i is not None)
+        previous = self.cb_accent.blockSignals(True)
+        self.cb_accent.setCurrentIndex(0 if i is None else i + 1)
+        self.cb_accent.blockSignals(previous)
+        if i is not None:
+            sx, sy = hearts.unit(item)
+            for spin, v, unit in zip((self.sp_accent_x, self.sp_accent_y, self.sp_accent_size),
+                                     hearts.pixels(item, i), (sx, sy, None)):
+                previous = spin.blockSignals(True)
+                if unit is not None:
+                    limit = int(hearts.MAX_OFFSET * unit)
+                    spin.setRange(-limit, limit)
+                spin.setValue(round(v))
+                spin.blockSignals(previous)
+        self.accent_panel.show()
 
     def _sync_style_panel(self, item):
         """把选中文字的属性同步到右侧控件（不触发回写）。"""
         widgets = (self.txt_content, self.cb_font, self.sp_size, self.sp_chars,
                    self.ck_bold, self.sp_stroke, self.sp_rot, self.cb_bubble,
-                   self.cb_tail, self.b_h, self.b_v)
+                   self.cb_tail, self.b_h, self.b_v, self.cb_fill,
+                   self.cb_heart_style, self.sp_heart_size, self.b_heart_end,
+                   self.b_fit_box, self.sp_scale_x, self.sp_scale_y, self.ck_hand, self.ck_accents,
+                   self.ck_ink, self.sp_tilt, self.sp_spacing)
         for w in widgets:
             w.blockSignals(True)
+        self.b_fit_box.setEnabled(True)
+        self.b_fit_box.setChecked(bool(getattr(item, "fit_box", False)))
         self.txt_content.setPlainText(item.text)
         self.cb_font.setCurrentFont(QFont(item.family))
         self.sp_size.setValue(int(round(item.size)))
@@ -2884,16 +4812,329 @@ class MainWindow(QMainWindow):
         self.cb_tail.setCurrentIndex(max(0, self.cb_tail.findData(item.tail)))
         self.b_v.setChecked(bool(item.vertical))
         self.b_h.setChecked(not item.vertical)
+        self.cb_fill.setCurrentIndex(max(0, self.cb_fill.findData(getattr(item, "fill_mode", "solid"))))
+        self.cb_heart_style.setCurrentIndex(
+            max(0, self.cb_heart_style.findData(getattr(item, "heart_style", "emoji"))))
+        try:
+            self.sp_heart_size.setValue(int(round(float(getattr(item, "heart_size", 100)))))
+        except (TypeError, ValueError):
+            self.sp_heart_size.setValue(100)
+        self.b_heart_end.setChecked(bool(getattr(item, "heart_end", False)))
+        self.ck_hand.setChecked(item.hand)
+        self.ck_ink.setChecked(item.brush_ink)
+        self.ck_ink.setEnabled(item.hand)
+        self.ck_accents.setChecked(item.accents)
+        self.sp_tilt.setEnabled(item.hand)
+        self.sp_tilt.setValue(item.tilt)
+        self.sp_spacing.setValue(item.spacing)
+        for sp, attr in ((self.sp_scale_x, "scale_x"), (self.sp_scale_y, "scale_y")):
+            try:
+                pct = int(round(float(getattr(item, attr, 1.0)) * 100))
+            except (TypeError, ValueError):
+                pct = 100
+            sp.setValue(max(sp.minimum(), min(sp.maximum(), pct)))
         for w in widgets:
             w.blockSignals(False)
+        fit_on = bool(getattr(item, "fit_box", False))
+        self.sp_chars.setEnabled(not fit_on)
+        self.sp_chars.setToolTip("「拖框重排」时按框宽（横排）/框高（竖排）自动决定每行/每列字数，无需手填" if fit_on else "")
+        self._set_scale_enabled(not fit_on)
         self.lbl_chars.setText("每列字数" if item.vertical else "每行字数")
+        self._sync_chars_spin(item)
+        self._sync_accent_panel(item)
+        self._sync_manga_panel(item)
 
     def _mini_label(self, text: str) -> QLabel:
         lbl = QLabel(text)
         lbl.setObjectName("sectionTitle")
         return lbl
 
-    def _color_swatches(self, layout, field: str, colors: list[str], stroke: bool = False):
+    def _font_quick_btn(self, short: str, fam: str, tip_prefix: str = "") -> QPushButton:
+        """字体快捷按钮：按钮文字直接用该字体渲染，点一下切换字体。"""
+        b = QPushButton(short)
+        b.setObjectName("mini")
+        b.setFixedHeight(23)
+        b.setStyleSheet(f"QPushButton{{padding:1px 6px; font-family:'{fam}';}}")
+        b.setToolTip(f"{tip_prefix}切换为 {fam}")
+        b.clicked.connect(lambda _=False, f=fam: self.cb_font.setCurrentFont(QFont(f)))
+        return b
+
+    def _build_manga_controls(self):
+        rows = QVBoxLayout()
+        rows.setSpacing(5)
+        picker = QHBoxLayout()
+        picker.setSpacing(4)
+        self.b_manga = QPushButton()
+        self.b_manga.setObjectName("mangaPicker")
+        self.b_manga.setIcon(ui.icon("manga"))
+        self.b_manga.setIconSize(QSize(22, 22))
+        self.b_manga.setFixedHeight(36)
+        self.b_manga.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.b_manga.setToolTip("预览所有日漫字效。选中文字后可以就地试换，未选中时可输入台词新建。")
+        self.b_manga.clicked.connect(self._open_manga_gallery)
+        picker.addWidget(self.b_manga, 1)
+        self.b_manga_prev, self.b_manga_next = QPushButton("‹"), QPushButton("›")
+        for button, step, tip in ((self.b_manga_prev, -1, "上一款字效"), (self.b_manga_next, 1, "下一款字效")):
+            button.setObjectName("mangaSwitch")
+            button.setToolTip(tip)
+            button.setFixedSize(29, 36)
+            button.clicked.connect(lambda checked=False, d=step: self._cycle_manga(d))
+            picker.addWidget(button)
+        self.b_words = QPushButton("＋ 拟声词库")
+        self.b_words.setObjectName("soundPicker")
+        self.b_words.setFixedHeight(36)
+        self.b_words.setToolTip(f"搜索 {len(WRITINGS)} 种中日文写法，选字效后新建独立文字层。保留已选台词。")
+        self.b_words.clicked.connect(lambda: self._open_manga_gallery(from_library=True))
+        picker.addWidget(self.b_words)
+        rows.addLayout(picker)
+        self.manga_options = QWidget()
+        row = QHBoxLayout(self.manga_options)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(QLabel("强度"))
+        self.sp_manga_amount = QSpinBox()
+        self.sp_manga_amount.setRange(0, manga.MAX_AMOUNT)
+        self.sp_manga_amount.setSingleStep(10)
+        self.sp_manga_amount.setSuffix("%")
+        self.sp_manga_amount.setToolTip("调节字形变化、阴影和装饰。设为 0 会保留基本字色、描边与排版。")
+        self.sp_manga_amount.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.sp_manga_amount.valueChanged.connect(lambda value: self._modify_manga(manga_amount=value))
+        row.addWidget(self.sp_manga_amount, 1)
+        self.ck_manga_marks = QCheckBox("装饰")
+        self.ck_manga_marks.setToolTip("单独开关颤线、速度线、星光、傍点等。小爱心由「点缀爱心」控制。")
+        self.ck_manga_marks.toggled.connect(lambda value: self._modify_manga(manga_marks=value))
+        row.addWidget(self.ck_manga_marks)
+        self.b_clear_manga = QPushButton("去特效")
+        self.b_clear_manga.setObjectName("mini")
+        self.b_clear_manga.setFixedHeight(26)
+        self.b_clear_manga.setToolTip("去掉日漫特效，保留文字、字体、颜色、排版和爱心")
+        self.b_clear_manga.clicked.connect(lambda: self._modify_manga(manga_style=""))
+        row.addWidget(self.b_clear_manga)
+        rows.addWidget(self.manga_options)
+        self._sync_manga_panel(None)
+        return rows
+
+    def _sync_manga_panel(self, item):
+        style = manga.LOOKS.get(item.manga_style) if item else None
+        self.b_manga.setText(style.name if style else f"日漫字效 · {len(manga.STYLES)} 款")
+        for widget in (self.b_manga_prev, self.b_manga_next, self.manga_options):
+            widget.setVisible(style is not None)
+        if style:
+            self.sp_manga_amount.blockSignals(True)
+            self.ck_manga_marks.blockSignals(True)
+            self.sp_manga_amount.setValue(item.manga_amount)
+            self.ck_manga_marks.setChecked(item.manga_marks)
+            self.ck_manga_marks.blockSignals(False)
+            self.sp_manga_amount.blockSignals(False)
+
+    def _modify_manga(self, **changes):
+        c = self.canvas
+        item = c.selected_text()
+        if not item or not any(getattr(item, k) != v for k, v in changes.items()):
+            return
+        c.finish_accent()
+        c.snapshot()
+        center = item._scene_center()
+        item.set_style(**changes)
+        item.setPos(center - item.transformOriginPoint())
+        self._sync_manga_panel(item)
+        self._sync_accent_panel(item)
+        self._sync_chars_spin(item)
+        c.notify_text_changed(item)
+        self._dirty()
+
+    def _cycle_manga(self, delta):
+        item = self.canvas.selected_text()
+        if item and item.manga_style in manga.LOOKS:
+            keys = tuple(manga.LOOKS)
+            self._comic_preset(keys[(keys.index(item.manga_style)+delta) % len(keys)])
+
+    def _open_manga_gallery(self, *, from_library=False):
+        if self.canvas.base_img is None:
+            self._status("先打开一张图片")
+            return
+        self._close_editor_on_view_change()
+        current = None if from_library else self.canvas.selected_text()
+        if current and current._heart_paths and not current._char_paths:
+            current = None
+        favorites_before = self.word_favorites.copy()
+        gallery = None
+        try:
+            if from_library:
+                word = choose_word(self, self.word_favorites)
+                if not word:
+                    return
+            gallery = MangaGallery(self, StrokeTextItem, current, self.word_favorites)
+            if from_library:
+                gallery._use_word(word)
+            if gallery.exec() == QDialog.Accepted and gallery.choice:
+                self._comic_preset(gallery.choice, phrase=gallery.phrase(), vertical=gallery.vertical,
+                                   palette=gallery.palette_key, new_layer=from_library)
+        finally:
+            if gallery is not None:
+                gallery.deleteLater()
+            if self.word_favorites != favorites_before:
+                self._schedule_save()
+            self.canvas.setFocus()
+
+    def _sound_anchor(self, item, visible):
+        """以可见画布为界，先避开已有文字，再选离中心最近的位置。"""
+        gap = min(visible.width(), visible.height()) * .025
+        used = [t.mapRectToScene(t.content_bounds()).adjusted(-gap, -gap, gap, gap)
+                for t in self.canvas.texts if t.isVisible()]
+        box = item.content_bounds()
+        center = visible.center()
+        if not used:
+            return center + item.transformOriginPoint() - box.center()
+        dx = max(0., (visible.width() - box.width()) / 2 - gap)
+        dy = max(0., (visible.height() - box.height()) / 2 - gap)
+
+        def score(point):
+            rect = box.translated(point - box.center())
+            overlap = sum(part.width() * part.height() for obstacle in used
+                          if not (part := rect.intersected(obstacle)).isEmpty())
+            return overlap, (point - center).manhattanLength()
+
+        offsets = (0, 1, -1, 2, -2, 3, -3, 4, -4)
+        points = (center + QPointF(dx * x / 4, dy * y / 4) for y in offsets for x in offsets)
+        return min(points, key=score) + item.transformOriginPoint() - box.center()
+
+    def _comic_preset(self, kind, *, phrase=None, vertical=None, palette=None, new_layer=False):
+        """有选区时就地换样式；空白处插入示例。散落的心每颗都是独立图层。"""
+        c = self.canvas
+        if c.base_img is None:
+            self._status("先打开一张图片")
+            return
+        self._close_editor_on_view_change()
+        c.finish_accent()
+        c._end_peek()
+        c.mask_editor.clear()
+        self._set_tool("text")
+        visible = c.mapToScene(c.viewport().rect()).boundingRect().intersected(
+            QRectF(0, 0, *c.base_img.size))
+        if visible.isEmpty():
+            visible = QRectF(0, 0, *c.base_img.size)
+        center = visible.center()
+        unit = min(visible.width(), visible.height())
+        current = None if new_layer else c.selected_text()
+        # 刚插入的独立爱心会自动选中，随后添加台词时保留这颗装饰。
+        if current and current._heart_paths and not current._char_paths:
+            current = None
+        c.snapshot()
+
+        def insert(item, at, angle=0):
+            item.setZValue(c._next_text_z())
+            item.setRotation(angle)
+            item.setPos(at - item.transformOriginPoint())
+            item.on_change = c._on_text_geometry_changed
+            c.scene().addItem(item)
+            c.texts.append(item)
+
+        if kind in ("trail", "solid", "outline"):
+            # 相对当前视口布局，离开选中状态后可逐个挪动、调色和旋转。
+            decorations = [
+                ("♥", .052, -.192, .035, -19), ("♡", -.024, -.116, .079, -29),
+                ("♥", .012, -.026, .033, -17), ("♡", .091, .042, .065, -11),
+                ("♥", -.02, .096, .027, -28), ("♡", .055, .194, .066, -22),
+            ] if kind == "trail" else [("♡" if kind == "outline" else "♥", 0, 0, .088, -18)]
+            for ch, dx, dy, size, angle in decorations:
+                item = StrokeTextItem(text=ch, size=max(12, min(400, round(size*unit))),
+                                      heart_style="sketch", heart_color="#F873B1", stroke_w=0,
+                                      bubble_w=0, bold=False)
+                insert(item, center + QPointF(dx*unit, dy*unit), angle)
+            tip = "爱心已添加，可单独拖动、缩放、旋转。按 Ctrl+Z 可撤销本次添加。"
+        elif kind in manga.LOOKS:
+            selected = manga.LOOKS[kind]
+            text = current.text if current and current.text.strip() else (phrase or selected.sample)
+            if vertical is None:
+                vertical = current.vertical if current else True
+            per = max(7, min(80, math.ceil(math.sqrt(len(text)))))
+            size = current.size if current else max(8, min(400, round(unit * min(.12, .81/per))))
+            if palette is None:
+                palette = current.manga_palette if current and current.manga_style else "original"
+            style = manga.preset(kind, size, vertical, palette)
+            if current:
+                item = current
+                anchor = item._scene_center()
+                # 保留已微调的爱心、原有气泡、文字框、旋转和拉伸比例。
+                if item.accent_edits != hearts.DEFAULT:
+                    style["accents"] = item.accents
+                item.set_style(text=text, **style)
+                item.setPos(anchor - item.transformOriginPoint())
+            else:
+                item = StrokeTextItem(text=text, size=size, chars=per, bubble_w=0, **style)
+                at = self._sound_anchor(item, visible) if new_layer or phrase in WRITINGS else center
+                insert(item, at)
+            tip = f"已套用「{selected.name}」。双击改字，点 ‹ › 换款，可调强度或关闭装饰。"
+        else:
+            sample = {"mist": "抱歉，\n花了这么久，\n我回来的时候\n有点迷路了，\n哈哈",
+                      "speech": "正好，\n我也想让内务部\n看看这个呢~", "pink": "哦？"}[kind]
+            pink = kind == "pink"
+            size = current.size if current else max(8, min(400, round(unit * (.115 if pink else .059))))
+            family = "Microsoft YaHei"
+            if pink:
+                fonts = load_bundled_fonts()
+                if QFontDatabase.hasFamily("Yozai"):
+                    family = "Yozai"
+                else:
+                    family = "KaiTi" if QFontDatabase.hasFamily("KaiTi") or not fonts else fonts[0][1]
+            style = dict(family=family, size=size, color=comic.PINK if pink else "#101012",
+                         stroke_color="#FFFFFF", bold=False, fill_mode="solid",
+                         stroke_w=min(20, max(1, round(size * .065))) if kind != "speech" else 0,
+                         vertical=pink, chars=7, bubble="none" if pink else kind,
+                         bubble_fill="#FFFFFF", bubble_w=0, tail="bl" if kind == "speech" else "none",
+                         hand=pink, accents=pink, heart_color=comic.PINK, heart_style="sketch",
+                         tilt=13, spacing=100, brush_ink=pink,
+                         manga_style="", manga_amount=100, manga_marks=True, manga_palette="original",
+                         heart_end=False, heart_size=100, scale_x=1., scale_y=1.,
+                         fit_box=False, box_w=0., box_h=0.)
+            if current:
+                item = current
+                anchor = item._scene_center()
+                item.set_style(**style)
+                item.setPos(anchor - item.transformOriginPoint())
+            else:
+                item = StrokeTextItem(text=sample, **style)
+                insert(item, center)
+            tip = ("双击改字。拖小爱心移动，拖白色方点缩放，按 Esc 返回整组。"
+                   if pink else "双击文字改内容，Shift+Enter 换行。选中文字后可继续调整样式。")
+        c.scene().clearSelection()
+        item.setSelected(True)
+        c.notify_text_changed(item)
+        c.text_selected.emit(item)
+        c.setFocus()
+        self._status(tip)
+
+    def _apply_cute_style(self):
+        """一键可爱手写风：内置手写字体 + 桃粉字 + 白色粗描边 + 不加粗（不改文字 / 字号 / 排版）。"""
+        item = self.canvas.selected_text()
+        if item is not None:
+            self.canvas.snapshot()
+        bundled = load_bundled_fonts()
+        widgets = (self.cb_font, self.ck_bold, self.sp_stroke, self.cb_fill)
+        for w in widgets:
+            w.blockSignals(True)
+        if bundled:
+            self.cb_font.setCurrentFont(QFont(bundled[0][1]))
+        self.ck_bold.setChecked(False)
+        self.sp_stroke.setValue(4)
+        idx = self.cb_fill.findData("solid")
+        if idx >= 0:
+            self.cb_fill.setCurrentIndex(idx)
+        for w in widgets:
+            w.blockSignals(False)
+        style = dict(family=self.cb_font.currentFont().family(), bold=False,
+                     stroke_w=4, fill_mode="solid", color="#FF5FA2", stroke_color="#FFFFFF")
+        self.canvas.set_default_text_style(**style)
+        if item is not None:
+            item.set_style(manga_style="", **style)
+            self._sync_manga_panel(item)
+            self.canvas.notify_text_changed(item)
+            self._sync_chars_spin(item)
+        self._schedule_save()
+        self._status("已套用可爱手写风：手写字体 + 桃粉字 + 白色粗描边 + 不加粗（可再自行微调）")
+
+    def _color_swatches(self, layout, field: str, colors: list[str], stroke: bool = False, tail=None):
         """一排预设色块 + 自定义取色，点一下就生效。"""
         row = QHBoxLayout()
         row.setSpacing(5)
@@ -2921,18 +5162,29 @@ class MainWindow(QMainWindow):
             edge.clicked.connect(lambda _=False: self._pick_color("stroke_color"))
             row.addWidget(edge)
         row.addStretch(1)
+        if tail is not None:
+            row.addWidget(tail)
         layout.addLayout(row)
 
     def _apply_color(self, field: str, color: str):
         item = self.canvas.selected_text()
-        self.canvas.set_default_text_style(**{field: color})
+        style = {field: color}
+        cur_fill = getattr(item, "fill_mode", "") if item else self.canvas.text_style.get("fill_mode", "solid")
+        # 点「渐变色」时如果当前还是纯色字，自动切到双色渐变，点了就能看到效果
+        if field == "color2" and str(cur_fill) == "solid":
+            style["fill_mode"] = "grad"
+            self.cb_fill.blockSignals(True)
+            idx = self.cb_fill.findData("grad")
+            self.cb_fill.setCurrentIndex(idx if idx >= 0 else 0)
+            self.cb_fill.blockSignals(False)
+        self.canvas.set_default_text_style(**style)
         if item:
             self.canvas.snapshot()
-            item.set_style(**{field: color})
+            item.set_style(**style)
             self.canvas.notify_text_changed(item)
         self._schedule_save()
         names = {"color": "字色", "stroke_color": "描边色", "bubble_fill": "气泡色",
-                 "bubble_stroke": "气泡边框"}
+                 "bubble_stroke": "气泡边框", "color2": "渐变色", "heart_color": "爱心色"}
         label = names.get(field, "颜色")
         self._status(f"{label} {color}" if item else f"新文字默认{label} {color}")
 
@@ -2947,11 +5199,98 @@ class MainWindow(QMainWindow):
             return
         self._apply_color(field, c.name().upper())
 
+    def _insert_heart(self):
+        """在右侧文字输入框的光标处插入一个爱心符号（会渲染成彩色爱心）。"""
+        cur = self.txt_content.textCursor()
+        if cur.position() == 0 and cur.selectionStart() == 0 and self.txt_content.toPlainText():
+            cur.movePosition(QTextCursor.End)      # 没编辑过时光标默认在开头，追加到末尾更符合习惯
+        cur.insertText("♥")
+        self.txt_content.setTextCursor(cur)
+        self.txt_content.setFocus()
+        self._status("已插入爱心 ♥（样式/颜色在「彩色爱心」区调整）")
+
     def _set_vertical(self, vertical: bool):
         self.b_v.setChecked(vertical)
         self.b_h.setChecked(not vertical)
         self.lbl_chars.setText("每列字数" if vertical else "每行字数")
         self._apply_text()
+
+    def _set_scale_enabled(self, on: bool):
+        """「拖框重排」下字号固定不缩放：拉宽/拉长数字框禁用（取消勾选后恢复可编辑）。"""
+        for sp, tip in ((self.sp_scale_x, "横向拉伸（拉宽/压窄）：100% = 原比例；也可直接拖文字框左右边手柄"),
+                        (self.sp_scale_y, "纵向拉伸（拉长/压扁）：100% = 原比例；也可直接拖文字框上下边手柄")):
+            sp.setEnabled(on)
+            sp.setToolTip(tip if on else "「拖框重排」下字号固定不变；取消勾选后可在此拉伸字形")
+
+    def _sync_chars_spin(self, item):
+        """「拖框重排」时把自动选出的每行/每列字数显示到数字框（此时数字框禁用，仅作显示）。"""
+        if item is None:
+            return
+        if bool(getattr(item, "fit_box", False)):
+            per = int(getattr(item, "_fit_per", 0) or 0)
+            if per > 0:
+                self.sp_chars.blockSignals(True)
+                self.sp_chars.setValue(max(self.sp_chars.minimum(), min(self.sp_chars.maximum(), per)))
+                self.sp_chars.blockSignals(False)
+
+    def _sync_scale_spins(self, item):
+        """把文字当前的拉宽/拉长比例（方框模式下是自动算出的比例）同步到数字框。"""
+        if item is None:
+            return
+        for sp, attr in ((self.sp_scale_x, "scale_x"), (self.sp_scale_y, "scale_y")):
+            try:
+                pct = int(round(float(getattr(item, attr, 1.0)) * 100))
+            except (TypeError, ValueError):
+                pct = 100
+            pct = max(sp.minimum(), min(sp.maximum(), pct))
+            if sp.value() != pct:
+                sp.blockSignals(True)
+                sp.setValue(pct)
+                sp.blockSignals(False)
+
+    def _on_scale_spin_changed(self):
+        """拉宽/拉长数字框：普通模式改拉伸比例（拉伸字形）；拖框重排下已禁用。"""
+        item = self.canvas.selected_text()
+        sx = self.sp_scale_x.value() / 100.0
+        sy = self.sp_scale_y.value() / 100.0
+        self.canvas.set_default_text_style(scale_x=sx, scale_y=sy)
+        if item:
+            self.canvas.snapshot()
+            item.apply_stretch(sx, sy)
+            self._sync_accent_panel(item)
+            self.canvas.notify_text_changed(item)
+            self._dirty()
+            self._update_layer_names()
+        self._schedule_save()
+
+    def _toggle_fit_box(self, checked: bool):
+        """勾选/取消「拖框重排」：方框模式下拖手柄 = 拉方框，只重排换行，字号保持不变。"""
+        item = self.canvas.selected_text()
+        if item is None or bool(getattr(item, "fit_box", False)) == bool(checked):
+            if item is None:
+                self.b_fit_box.blockSignals(True)
+                self.b_fit_box.setChecked(False)
+                self.b_fit_box.blockSignals(False)
+            return
+        self.canvas.snapshot()
+        item.set_fit_box(bool(checked))
+        self._sync_accent_panel(item)
+        self.canvas.notify_text_changed(item)
+        self._sync_scale_spins(item)
+        self._sync_chars_spin(item)
+        self.sp_chars.setEnabled(not bool(checked))
+        self._set_scale_enabled(not bool(checked))
+        if not checked:
+            # 关闭时每行/每列字数已写回自动选出的值，同步到面板
+            self.sp_chars.blockSignals(True)
+            self.sp_chars.setValue(
+                max(self.sp_chars.minimum(), min(self.sp_chars.maximum(), int(getattr(item, "chars", 10)))))
+            self.sp_chars.blockSignals(False)
+        self.sp_chars.setToolTip("「拖框重排」时按框宽（横排）/框高（竖排）自动决定每行/每列字数，无需手填" if checked else "")
+        self._dirty()
+        self._schedule_save()
+        self._status("已开启「拖框重排」：拖边/角手柄拉方框，只改换行/换列，字号保持不变" if checked
+                     else "已关闭「拖框重排」：拖手柄变回拉伸字形（拉宽/拉长）")
 
     def _apply_text(self):
         item = self.canvas.selected_text()
@@ -2962,14 +5301,37 @@ class MainWindow(QMainWindow):
                      size=self.sp_size.value(), chars=self.sp_chars.value(),
                      bold=self.ck_bold.isChecked(), stroke_w=self.sp_stroke.value(),
                      vertical=vertical, bubble=bubble,
-                     tail=self.cb_tail.currentData() or "bl")
+                     hand=self.ck_hand.isChecked(), accents=self.ck_accents.isChecked(),
+                     brush_ink=self.ck_ink.isChecked(),
+                     tilt=self.sp_tilt.value(), spacing=self.sp_spacing.value(),
+                     tail=self.cb_tail.currentData() or "bl",
+                     fill_mode=self.cb_fill.currentData() or "solid",
+                     heart_style=self.cb_heart_style.currentData() or "emoji",
+                     heart_end=self.b_heart_end.isChecked(),
+                     heart_size=self.sp_heart_size.value())
         self.canvas.set_default_text_style(**style)
         if item:
-            if item.text != text or item.vertical != vertical or item.bubble != bubble:
+            if item.text != text or any(getattr(item, k) != v for k, v in style.items()):
                 self.canvas.snapshot()
-            item.set_text(text)
-            item.set_style(**style)
+            else:
+                self._schedule_save()
+                return
+            # 拖框重排下用户主动改字号：方框按比例跟着放大/缩小，框内每行字数不变，
+            # 视觉字号严格等于新设定的字号（只有用户改「字号」才会变，其他操作绝不自动改字号）
+            if (bool(getattr(item, "fit_box", False))
+                    and float(getattr(item, "box_w", 0.0) or 0.0) > 0.01
+                    and float(getattr(item, "box_h", 0.0) or 0.0) > 0.01):
+                old_sz = float(item.size)
+                new_sz = float(style["size"])
+                if old_sz > 0.01 and abs(new_sz - old_sz) > 0.01:
+                    k = new_sz / old_sz
+                    item.box_w = max(6.0, min(20000.0, float(item.box_w) * k))
+                    item.box_h = max(6.0, min(20000.0, float(item.box_h) * k))
+            item.set_style(text=text, **style)
+            self._sync_accent_panel(item)
             self.canvas.notify_text_changed(item)
+            self._sync_scale_spins(item)      # 方框模式下改字/改字号会改变自动拉伸比例，刷新数字
+            self._sync_chars_spin(item)       # 自动换行选出的每行/每列字数也同步显示
             self._dirty()
             self._update_layer_names()
         self._schedule_save()
@@ -3000,8 +5362,105 @@ class MainWindow(QMainWindow):
         self.sp_rot.blockSignals(False)
         self._dirty()
 
+    def _reset_scale(self):
+        """普通模式：把拉宽/拉长恢复为 100%；拖框重排：把方框恢复为当前字号的文字自然大小（不改字号）。"""
+        item = self.canvas.selected_text()
+        if item is None:
+            self.sp_scale_x.blockSignals(True)
+            self.sp_scale_y.blockSignals(True)
+            self.sp_scale_x.setValue(100)
+            self.sp_scale_y.setValue(100)
+            self.sp_scale_x.blockSignals(False)
+            self.sp_scale_y.blockSignals(False)
+            self.canvas.set_default_text_style(scale_x=1.0, scale_y=1.0)
+            self._status("新文字拉伸比例已恢复 100%")
+            self._schedule_save()
+            return
+        if (not bool(getattr(item, "fit_box", False))
+                and abs(float(item.scale_x) - 1.0) < 1e-4
+                and abs(float(item.scale_y) - 1.0) < 1e-4):
+            return
+        self.canvas.snapshot()
+        for sp in (self.sp_scale_x, self.sp_scale_y):
+            sp.blockSignals(True)
+            sp.setValue(100)
+            sp.blockSignals(False)
+        item.reset_stretch()
+        self._sync_accent_panel(item)
+        self.canvas.set_default_text_style(scale_x=1.0, scale_y=1.0)
+        self.canvas.notify_text_changed(item)
+        self._sync_scale_spins(item)
+        self._sync_chars_spin(item)
+        self._dirty()
+        self._schedule_save()
+        self._status("方框已恢复为文字自然大小（字号不变）" if getattr(item, "fit_box", False)
+                     else "已恢复原比例（拉宽 100% · 拉长 100%）")
+
     def _dirty(self):
         self.lbl_count.setText("")
+
+    # ---------------------------------------------------------------- 可编辑草稿
+
+    def _show_draft(self, path=None):
+        self._draft_path = path
+        self._draft_keys = {p: self._content_key(state[0]) for p, state in self._edits.items()} if path else {}
+        self.setWindowTitle(f"{path.name}   |   {WINDOW_TITLE}" if path else WINDOW_TITLE)
+        self.draft_note.setText(f"当前草稿\n{path.name}\n草稿仅记录编辑参数，请保留原图。"
+                                if path else "保留本组每张图片的图层和编辑参数。草稿需要配合原图使用。")
+
+    def save_draft(self, save_as=False):
+        if not self.files:
+            self._status("先打开一组图片")
+            return False
+        if self.canvas._active or self.canvas._rect_start is not None:
+            self._status("请先完成当前笔画")
+            return False
+        self._save_current_edit()
+        path = self._draft_path
+        if not path or save_as:
+            default = self.files[0].parent / ("漫画草稿" + drafts.SUFFIX)
+            chosen, _ = QFileDialog.getSaveFileName(
+                self, "保存整组编辑参数，请同时保留原图", str(path or default),
+                "打码工坊草稿 (*.mosaic.json)")
+            if not chosen:
+                return False
+            path = Path(chosen)
+            if not path.name.lower().endswith(drafts.SUFFIX):
+                path = path.with_name(path.name.removesuffix(".json") + drafts.SUFFIX)
+                if path.exists() and QMessageBox.question(
+                        self, APP_NAME, f"{path.name} 已存在，要替换这份草稿吗？") != QMessageBox.Yes:
+                    return False
+        try:
+            drafts.save(path, self.files, self.index, self._edits, self._source_stamps)
+        except (OSError, ValueError, TypeError) as exc:
+            QMessageBox.warning(self, APP_NAME, f"未保存草稿\n{exc}")
+            return False
+        self._show_draft(path)
+        self._status(f"已保存 {len(self.files)} 张图片的编辑参数，重新打开时需要原图。")
+        return True
+
+    def open_draft(self):
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "打开打码工坊草稿", self._last_open_dir, "打码工坊草稿 (*.mosaic.json)")
+        if chosen:
+            self._read_draft(Path(chosen))
+
+    def _read_draft(self, path):
+        if not self._confirm_switch_folder("打开草稿"):
+            return False
+        try:
+            files, index, edits, stamps = drafts.load(path, IMAGE_EXTS, StrokeTextItem().to_dict())
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+            QMessageBox.warning(self, APP_NAME, f"无法打开草稿，保留当前画布。\n{exc}")
+            return False
+        if not self.load_files(files, index, draft=(edits, stamps)):
+            return False
+        self._show_draft(path)
+        self._cur_dir = files[index].parent
+        self._last_open_dir = str(self._cur_dir)
+        self._refresh_folders(self._cur_dir)
+        self._status(f"已恢复 {len(files)} 张图片，其中 {len(edits)} 张有编辑。")
+        return True
 
     # ---------------------------------------------------------------- 文件
 
@@ -3009,12 +5468,13 @@ class MainWindow(QMainWindow):
         start_dir = self._last_open_dir if self._last_open_dir and Path(self._last_open_dir).is_dir() else ""
         paths, _ = QFileDialog.getOpenFileNames(
             self, "选择图片", start_dir, "图片 (*.png *.jpg *.jpeg *.webp *.bmp)")
-        if paths:
+        if paths and self._confirm_switch_folder("打开其他图片"):
             chosen = [Path(p) for p in paths]
+            if not self.load_files(chosen):
+                return
             self._cur_dir = chosen[0].parent
             self._last_open_dir = str(self._cur_dir)
             self._schedule_save()
-            self.load_files(chosen)
             self._refresh_folders(self._cur_dir)
 
     def open_folder(self):
@@ -3030,44 +5490,38 @@ class MainWindow(QMainWindow):
         target = self._cur_dir or (Path(self._last_open_dir) if self._last_open_dir else None)
         if target and target.is_dir():
             self._refresh_folders(target, prefill_only=(self._cur_dir is None))
-            self._status("已刷新同级文件夹列表")
+            self._status("正在后台统计文件夹图片数…")
+
+    def _cancel_folder_request(self):
+        if self._folder_request:
+            future, stop, _, _ = self._folder_request
+            self._folder_request = None
+            stop.set()
+            future.cancel()
 
     def _refresh_folders(self, active_dir: Path, prefill_only: bool = False):
-        """扫描同一父目录下的所有含图子文件夹（若打开的是父目录本身，则列出其子文件夹）。"""
+        self._cancel_folder_request()
         if not active_dir or not active_dir.is_dir():
             return
-        parent = active_dir if not _folder_has_direct_images(active_dir) else active_dir.parent
-        candidates: list[tuple[Path, int, str]] = []
+        self._sibling_dirs = []
+        self.b_folder_prev.setEnabled(False)
+        self.b_folder_next.setEnabled(False)
+        self.cb_folder.clear()
+        self.cb_folder.addItem(active_dir.name + "   …", active_dir)
+        self.cb_folder.setCurrentIndex(0)
+        stop = Event()
+        future = self._thumb_pool.submit(_folder_counts, active_dir, stop)
+        self._folder_request = (future, stop, active_dir, prefill_only)
+        self._thumb_timer.start()
 
-        if parent == active_dir:
-            # 打开的是含多个子文件夹的总目录：第一项为「全部」，后面列各个子文件夹
-            total = len(_scan_folder_images(active_dir))
-            candidates.append((active_dir, total, f"全部（{active_dir.name}）"))
-            try:
-                subdirs = sorted(
-                    (d for d in active_dir.iterdir()
-                     if d.is_dir() and d.name != "打码" and not d.name.startswith(".")),
-                    key=lambda d: _nat_key(d.name),
-                )
-            except OSError:
-                subdirs = []
-            for d in subdirs:
-                cnt = len(_scan_folder_images(d))
-                if cnt > 0:
-                    candidates.append((d, cnt, d.name))
-        else:
-            try:
-                subdirs = sorted(
-                    (d for d in parent.iterdir()
-                     if d.is_dir() and d.name != "打码" and not d.name.startswith(".")),
-                    key=lambda d: _nat_key(d.name),
-                )
-            except OSError:
-                subdirs = [active_dir]
-            for d in subdirs:
-                cnt = len(_scan_folder_images(d))
-                if cnt > 0 or d == active_dir:
-                    candidates.append((d, cnt, d.name))
+    def _finish_folder_request(self):
+        future, _, active_dir, prefill_only = self._folder_request
+        self._folder_request = None
+        if future.cancelled() or future.exception():
+            self._status("文件夹统计未完成，可点击刷新重试")
+            self.b_folder_refresh.setEnabled(True)
+            return
+        parent, candidates = future.result()
 
         self._sibling_dirs = [c[0] for c in candidates]
         self.cb_folder.blockSignals(True)
@@ -3098,25 +5552,35 @@ class MainWindow(QMainWindow):
         """若当前文件夹还有已编辑未导出的图片，切换/退出前提醒并允许先一键批量导出。"""
         if not self.files:
             return True
+        self._flush_bg_exports()
         self._save_current_edit()
-        pending = [p for p in self._edits if p not in self._exported]
+        pending = []
+        for p in self._edits.keys() | self._draft_keys.keys():
+            current = self._content_key(self._edits[p][0]) if p in self._edits else None
+            if self._draft_path and current == self._draft_keys.get(p):
+                continue
+            if self._draft_path or p not in self._exported:
+                pending.append(p)
         if not pending:
             return True
         box = QMessageBox(self)
         box.setWindowTitle(APP_NAME)
         box.setIcon(QMessageBox.Question)
-        box.setText(f"当前文件夹还有 {len(pending)} 张已编辑但未导出的图片。")
-        box.setInformativeText(f"{action}后会丢失这些未导出的修改，要先批量导出吗？")
+        box.setText(f"还有 {len(pending)} 张图片的修改未保存。")
+        box.setInformativeText(f"{action}前，可以保存可编辑的草稿。导出的成图会合并图层，不会更新草稿。")
+        b_draft = box.addButton("保存草稿", QMessageBox.AcceptRole)
         b_exp = box.addButton("先批量导出", QMessageBox.AcceptRole)
-        b_go = box.addButton("直接继续" if action == "切换文件夹" else "直接退出", QMessageBox.DestructiveRole)
+        b_go = box.addButton("直接退出" if action == "关闭程序" else "直接继续", QMessageBox.DestructiveRole)
         box.addButton("取消", QMessageBox.RejectRole)
         box.exec()
         clicked = box.clickedButton()
+        if clicked is b_draft:
+            return self.save_draft()
         if clicked is b_go:
             return True
         if clicked is b_exp:
             self.open_batch_export()
-            still = [p for p in self._edits if p not in self._exported]
+            still = [p for p in pending if p not in self._exported]
             return len(still) == 0
         return False
 
@@ -3124,7 +5588,7 @@ class MainWindow(QMainWindow):
         if not folder or not folder.is_dir():
             self._status("文件夹不存在")
             return False
-        if self._cur_dir == folder and self.files:
+        if self._cur_dir == folder and self.files and not warn_empty:
             return True
         if not self._confirm_switch_folder():
             if self._cur_dir:
@@ -3139,10 +5603,11 @@ class MainWindow(QMainWindow):
             if self._cur_dir:
                 self._refresh_folders(self._cur_dir)
             return False
+        if not self.load_files(files):
+            return False
         self._cur_dir = folder
         self._last_open_dir = str(folder)
         self._schedule_save()
-        self.load_files(files)
         self._refresh_folders(folder)
         self._status(f"已切换文件夹：{folder.name}（{len(files)} 张）")
         return True
@@ -3178,16 +5643,54 @@ class MainWindow(QMainWindow):
         else:
             self._status("已经是最后一个同级文件夹")
 
-    def load_files(self, files: list[Path], start: int = 0):
+    def load_files(self, files: list[Path], start: int = 0, draft=None) -> bool:
+        files = list(dict.fromkeys(files))
+        if not files:
+            return False
+        # 先确认新组有可显示的图片，避免旧画布被误存到打开失败的路径。
+        for offset in range(len(files)):
+            row = (start + offset) % len(files)
+            try:
+                first = _open_image_oriented(files[row])
+                break
+            except Exception:
+                if draft:
+                    QMessageBox.warning(self, APP_NAME, f"无法读取草稿的当前图片\n{files[row]}")
+                    return False
+                continue
+        else:
+            QMessageBox.warning(self, APP_NAME, "这组文件中没有可读取的图片。")
+            return False
+        self._flush_bg_exports()
         self.files = files
+        self._file_rows = {path: i for i, path in enumerate(files)}
         self.index = -1
         self._edits.clear()
+        self._empty_history.clear()
+        self._source_stamps = {}
+        self._show_draft()
+        if draft:
+            self._edits.update(draft[0])
+            self._source_stamps.update(draft[1])
         self._exported.clear()
-        self._thumbs.clear()
+        self._export_states.clear()
+        self.lbl_count.clear()
+        self._output_names = _export_names(files, self.output_root)
         self._thumb_timer.stop()
+        self._cancel_folder_request()
         self._thumb_gen += 1
-        self._thumb_queue = list(enumerate(files))
+        for fut in self._thumb_pending:
+            fut.cancel()
+        self._thumb_queue = deque((i, files[i]) for i in range(row, len(files)))
+        self._thumb_queue.extend((i, files[i]) for i in range(row))
 
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.file_filter.blockSignals(True)
+        self.file_filter.setCurrentIndex(0)
+        self.file_filter.blockSignals(False)
+        self._visible_rows = set(range(len(files)))
         self.file_list.blockSignals(True)
         self.file_list.clear()
         for p in files:
@@ -3199,22 +5702,52 @@ class MainWindow(QMainWindow):
         self.lbl_files_head.setText(f"文件（{len(files)}）")
         self._set_controls_enabled(True)
         self.empty.hide()
-        self._load_index(start)
+        self._load_index(row, first)
+        if draft:
+            self._refresh_file_badges()
+        self._sync_quick()
         if self._thumb_queue:
             self._thumb_timer.start()
+        return True
 
     def _pump_thumbs(self):
-        """分批异步解码左侧缩略图，避免大文件夹卡死界面。"""
-        gen = self._thumb_gen
-        for _ in range(6):
-            if not self._thumb_queue or gen != self._thumb_gen:
-                break
-            row, p = self._thumb_queue.pop(0)
-            it = self.file_list.item(row)
-            if it is not None:
-                it.setIcon(QIcon(self._thumb(p)))
-        if not self._thumb_queue:
+        """限制在途请求，切文件夹后忽略旧任务的结果。"""
+        if self._folder_request and self._folder_request[0].done():
+            self._finish_folder_request()
+        for fut, (generation, row) in list(self._thumb_pending.items()):
+            if not fut.done():
+                continue
+            del self._thumb_pending[fut]
+            if generation != self._thumb_gen or fut.cancelled() or fut.exception():
+                continue
+            img = fut.result()
+            if not img.isNull():
+                icon = QIcon(QPixmap.fromImage(img))
+                self.file_list.item(row).setIcon(icon)
+                self.thumbnail_ready.emit(row, icon)
+        while self._thumb_queue and len(self._thumb_pending) < 6:
+            row, path = self._thumb_queue.popleft()
+            fut = self._thumb_pool.submit(_read_thumbnail, path)
+            self._thumb_pending[fut] = (self._thumb_gen, row)
+        if not self._thumb_queue and not self._thumb_pending and not self._folder_request:
             self._thumb_timer.stop()
+
+    @staticmethod
+    def _content_key(state):
+        """仅比较影响图像的图层数据，忽略当前选中层及撤销栈。"""
+        if not state:
+            return None
+        layers, _, texts = state
+        if not texts and not any(layer["strokes"] for layer in layers):
+            return None
+        return layers, texts
+
+    def _on_canvas_edited(self):
+        if 0 <= self.index < len(self.files):
+            self._exported.discard(self.files[self.index])
+            self._refresh_file_badge(self.index)
+            self.lbl_count.clear()
+
 
     def _save_current_edit(self):
         """把当前画布上的打码与文字状态暂存起来，切换图片不会丢失。"""
@@ -3222,77 +5755,128 @@ class MainWindow(QMainWindow):
             return
         if self._editing is not None:
             self._close_inline_editor()
+        if self.canvas._active is not None:
+            self.canvas._commit_brush()
+        self.canvas.finish_accent()
+        self.canvas.mask_editor.finish()
         cur = self.files[self.index]
+        self.canvas._end_peek()
         saved = self.canvas.export_edit_state()
-        if saved is not None:
+        key = self._content_key(saved[0] if saved else None)
+        if saved and (key is not None or self._export_states.get(cur) is not None):
             self._edits[cur] = saved
-            if self.canvas._dirty:
-                self._exported.discard(cur)
+            self._empty_history.pop(cur, None)
         else:
             self._edits.pop(cur, None)
+            if saved:
+                self._empty_history[cur] = saved
+            else:
+                self._empty_history.pop(cur, None)
+        if cur in self._export_states and self._export_states[cur] == key:
+            self._exported.add(cur)
+            self.canvas._dirty = False
+        else:
+            self._exported.discard(cur)
+        self._refresh_file_badge(self.index)
+
+    def _refresh_file_badge(self, row: int, update_counts=True):
+        path = self.files[row]
+        item = self.file_list.item(row)
+        if item is None:
+            return
+        if any(src == path for src, _ in self._bg_futures.values()):
+            mark = "… "
+        elif path in self._exported:
+            mark = "✓ "
+        elif path in self._edits or (row == self.index and self.canvas._dirty and self.canvas.has_marks()):
+            mark = "● "
+        else:
+            mark = ""
+        item.setText(mark + path.name)
+        self._filter_row(row)
+        if update_counts:
+            self._update_counts()
+
+    def _filter_row(self, row):
+        path = self.files[row]
+        mode = self.file_filter.currentIndex()
+        edited = path in self._edits or (row == self.index and self.canvas._dirty and
+                                         (self.canvas.has_marks() or self.canvas._active is not None))
+        done = path in self._exported
+        match = (mode == 0 or mode == 1 and edited and not done or
+                 mode == 2 and done or mode == 3 and not edited)
+        visible = match and self.search.text().strip().casefold() in path.name.casefold()
+        if visible != (row in self._visible_rows):
+            self.file_list.item(row).setHidden(not visible)
+            if visible:
+                self._visible_rows.add(row)
+            else:
+                self._visible_rows.discard(row)
+
+    def _filter_files(self, *_):
+        for row in range(len(self.files)):
+            self._filter_row(row)
+        self._update_counts()
+        if self.index in self._visible_rows:
+            self.file_list.scrollToItem(self.file_list.item(self.index))
+
+    def _update_counts(self):
+        n, shown = len(self.files), len(self._visible_rows)
+        self.lbl_files_head.setText(f"文件  {shown} / {n}" if shown != n else f"文件  {n}")
+        self.lbl_progress.setText(f"第 {self.index + 1} / {n} 张    已导出 {len(self._exported)} 张" if n else "")
 
     def _refresh_file_badges(self):
         self.file_list.blockSignals(True)
-        for row, p in enumerate(self.files):
-            it = self.file_list.item(row)
-            if it is None:
-                continue
-            if p in self._exported:
-                mark = "✓ "
-            elif p in self._edits:
-                mark = "● "
-            else:
-                mark = ""
-            it.setText(mark + p.name)
+        for row in range(len(self.files)):
+            self._refresh_file_badge(row, update_counts=False)
         self.file_list.blockSignals(False)
+        self._update_counts()
 
-    def _thumb(self, path: Path) -> QPixmap:
-        if path in self._thumbs:
-            return self._thumbs[path]
-        pm = QPixmap(54, 54)
-        pm.fill(QColor("#2b313a"))
-        try:
-            reader = QImageReader(str(path))
-            reader.setAutoTransform(True)
-            size = reader.size()
-            if size.isValid():
-                size.scale(QSize(54, 54), Qt.KeepAspectRatio)
-                reader.setScaledSize(size)
-            img = reader.read()
-            if not img.isNull():
-                pm = QPixmap.fromImage(img)
-        except Exception:
-            pass
-        self._thumbs[path] = pm
-        return pm
-
-    def _load_index(self, i: int):
+    def _load_index(self, i: int, img: Image.Image | None = None):
         if not (0 <= i < len(self.files)):
             return
+        path = self.files[i]
+        if path in self._edits and path in self._source_stamps:
+            try:
+                if drafts.stamp(path) != self._source_stamps[path]:
+                    raise ValueError("原图已变化，请先恢复原图，避免遮挡位置错位。")
+            except (OSError, ValueError) as exc:
+                self.file_list.blockSignals(True)
+                self.file_list.setCurrentRow(self.index)
+                self.file_list.blockSignals(False)
+                QMessageBox.warning(self, APP_NAME, f"无法恢复 {path.name}\n{exc}")
+                return
+        if img is None:
+            try:
+                img = _open_image_oriented(path)
+            except Exception as e:
+                self.file_list.blockSignals(True)
+                self.file_list.setCurrentRow(self.index)
+                self.file_list.blockSignals(False)
+                QMessageBox.warning(self, APP_NAME, f"打不开这张图片：\n{path}\n\n{e}")
+                return
         if self.index >= 0 and self.index != i:
             self._save_current_edit()
         self.index = i
-        path = self.files[i]
         try:
-            img = _open_image_oriented(path)
-        except Exception as e:
-            QMessageBox.warning(self, APP_NAME, f"打不开这张图片：\n{path}\n\n{e}")
-            return
-        if self._editing is not None:
-            self._close_inline_editor()
+            self._source_stamps[path] = drafts.stamp(path)
+        except OSError:
+            pass
         self.canvas.set_image(img, path)
-        if path in self._edits:
-            self.canvas.restore_edit_state(self._edits[path])
+        saved = self._edits.get(path) or self._empty_history.get(path)
+        if saved:
+            self.canvas.restore_edit_state(saved)
             self.canvas._dirty = False
 
         self.file_list.blockSignals(True)
         self.file_list.setCurrentRow(i)
         self.file_list.blockSignals(False)
-        self._refresh_file_badges()
+        self._refresh_file_badge(i)
         self.file_list.scrollToItem(self.file_list.item(i))
 
         w, h = img.size
-        self.lbl_file.setText(f"{path.name}   ·   {w} × {h}")
+        self.lbl_file.setText(f"{path.name if len(path.name) <= 42 else path.name[:24] + '…' + path.name[-15:]}   ·   {w} × {h}")
+        self.lbl_file.setToolTip(str(path))
         self.lbl_info.setText("")
         self.lbl_zoom.setText("")
         self._sync_zoom_label()
@@ -3302,12 +5886,17 @@ class MainWindow(QMainWindow):
             self._load_index(row)
 
     def prev_image(self):
-        if self.index > 0:
-            self._load_index(self.index - 1)
+        self._step_image(-1)
 
     def next_image(self):
-        if self.index + 1 < len(self.files):
-            self._load_index(self.index + 1)
+        self._step_image(1)
+
+    def _step_image(self, direction):
+        for row in range(self.index + direction, len(self.files) if direction > 0 else -1, direction):
+            if row in self._visible_rows:
+                self._load_index(row)
+                return
+        self._status("已到当前列表末尾" if direction > 0 else "已到当前列表开头")
 
     def _sync_zoom_label(self):
         self._on_zoom_changed(self.canvas.zoom_factor())
@@ -3322,21 +5911,42 @@ class MainWindow(QMainWindow):
             return self.output_root
         return src.parent / "打码"
 
+    @property
+    def masked_only(self):
+        return self.export_mode.currentIndex() == 1
+
+    def _sync_output_labels(self):
+        dest = self.output_root or "各原图同级的「打码」文件夹"
+        subdirs = MOSAIC_SUBDIR if self.masked_only else f"{MOSAIC_SUBDIR} / {CLEAN_SUBDIR}"
+        self.lbl_out.setText(f"输出到 {dest}\n子目录  {subdirs}")
+        self.b_out_reset.setEnabled(bool(self.output_root))
+        self.btn_export.setText("导出成图" if self.masked_only else "导出两份")
+        self.btn_export.setToolTip(f"导出到 {subdirs}  Ctrl+S")
+        self.export_note.setText("只输出带可见打码层的成图。请先检查遮挡范围，原有的「无信息」文件不会被删除。"
+                                 if self.masked_only else "「无信息」保留文字和气泡，但不含黑幕、模糊和马赛克。")
+
+    def _change_export_mode(self, *_):
+        # 导出标记只对当前模式和输出目录有效。
+        self._flush_bg_exports()
+        self._exported.clear()
+        self._export_states.clear()
+        self._output_names = _export_names(self.files, self.output_root)
+        self._sync_output_labels()
+        self._refresh_file_badges()
+        self.lbl_count.clear()
+        self._schedule_save()
+
     def choose_output(self):
         start_dir = str(self.output_root) if self.output_root and self.output_root.is_dir() else self._last_open_dir
         d = QFileDialog.getExistingDirectory(self, "选择输出目录", start_dir or "")
-        if d:
+        if d and Path(d) != self.output_root:
             self.output_root = Path(d)
-            self.lbl_out.setText(f"输出到：{self.output_root}")
-            self.b_out_reset.setEnabled(True)
-            self._schedule_save()
+            self._change_export_mode()
 
     def _reset_output(self):
         self.output_root = None
-        self.lbl_out.setText("输出到：原图同级的「打码」文件夹")
-        self.b_out_reset.setEnabled(False)
-        self._schedule_save()
-        self._status("已恢复默认输出目录（原图同级的「打码」文件夹）")
+        self._change_export_mode()
+        self._status("已恢复默认输出目录")
 
     def open_output(self):
         if self.index < 0:
@@ -3393,106 +6003,174 @@ class MainWindow(QMainWindow):
         mosaic_qimg: QImage | None,
         clean_qimg: QImage | None,
         has_alpha: bool,
-    ) -> tuple[Path, Path]:
+        output_stem: str | None = None,
+        masked_only: bool = False,
+        protected=(),
+    ) -> tuple[Path, Path | None]:
         """线程安全的后台编码与写盘任务（释放 GIL，可多核并行）。"""
-        out_dir.mkdir(parents=True, exist_ok=True)
-        mosaic_path = out_dir / f"{src.stem}_马赛克.png"
-
-        if mosaic_qimg is None:
-            # 未修改原图：直接无损去元数据写出两份
-            clean_bytes, clean_ext = cls._clean_original_bytes(src)
-            clean_bytes = cls._strip_metadata(clean_bytes, clean_ext)
-            if clean_ext == ".png":
-                mosaic_png = clean_bytes
-            else:
-                img = _open_image_oriented(src)
-                ha = _image_has_transparency(img)
-                buf = io.BytesIO()
-                img.convert("RGBA" if ha else "RGB").save(buf, format="PNG", compress_level=1)
-                mosaic_png = buf.getvalue()
-            clean_path = out_dir / f"{src.stem}_无信息{clean_ext}"
-            mosaic_path.write_bytes(mosaic_png)
-            clean_path.write_bytes(clean_bytes)
-            return mosaic_path, clean_path
-
-        mosaic_png = _qimage_to_png_bytes(mosaic_qimg, has_alpha=has_alpha)
-        if clean_qimg is not None:
+        mosaic_dir = out_dir / MOSAIC_SUBDIR
+        clean_dir = out_dir / CLEAN_SUBDIR
+        mosaic_dir.mkdir(parents=True, exist_ok=True)
+        stem = output_stem or src.stem
+        mosaic_path = mosaic_dir / f"{stem}.png"
+        if masked_only and mosaic_qimg is not None:
+            clean_bytes, clean_ext = None, None
+        elif clean_qimg is not None:
             clean_bytes = _qimage_to_png_bytes(clean_qimg, has_alpha=has_alpha)
             clean_ext = ".png"
         else:
             clean_bytes, clean_ext = cls._clean_original_bytes(src)
             clean_bytes = cls._strip_metadata(clean_bytes, clean_ext)
+        clean_path = None if masked_only else clean_dir / f"{stem}{clean_ext}"
+        if clean_path:
+            clean_dir.mkdir(parents=True, exist_ok=True)
+        if mosaic_qimg is not None and mosaic_qimg is clean_qimg and clean_bytes is not None:
+            mosaic_png = clean_bytes
+        elif mosaic_qimg is not None:
+            mosaic_png = _qimage_to_png_bytes(mosaic_qimg, has_alpha=has_alpha)
+        elif clean_ext == ".png":
+            mosaic_png = clean_bytes
+        else:
+            img = _open_image_oriented(src)
+            mode = "RGBA" if _image_has_transparency(img) else "RGB"
+            buf = io.BytesIO()
+            img.convert(mode).save(buf, format="PNG", compress_level=1)
+            mosaic_png = cls._strip_metadata(buf.getvalue(), ".png")
 
-        clean_path = out_dir / f"{src.stem}_无信息{clean_ext}"
-        mosaic_path.write_bytes(mosaic_png)
-        clean_path.write_bytes(clean_bytes)
+        # 两份先写到各自目标目录的临时文件。编码失败、空间不足时不截断已有成图。
+        staged, backup = [], None
+        try:
+            for target, data in ((mosaic_path, mosaic_png), (clean_path, clean_bytes)):
+                if target is None:
+                    continue
+                if target in protected or target.resolve() in protected or target.resolve() == src.resolve():
+                    raise ValueError("输出路径与本组原图冲突，请更换输出目录")
+                with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as tmp:
+                    staged.append((Path(tmp.name), target))
+                    tmp.write(data)
+            # 两个目录间无法原子提交。保留第一份旧成图，第二份被占用时回滚第一份。
+            if len(staged) == 2 and mosaic_path.exists():
+                with tempfile.NamedTemporaryFile(dir=mosaic_dir, suffix=".tmp", delete=False) as tmp:
+                    backup = Path(tmp.name)
+                shutil.copyfile(mosaic_path, backup)
+            staged[0][0].replace(mosaic_path)
+            if clean_path:
+                try:
+                    staged[1][0].replace(clean_path)
+                except OSError:
+                    if backup:
+                        saved, backup = backup, None
+                        try:
+                            saved.replace(mosaic_path)
+                        except OSError as exc:
+                            raise OSError(f"旧成图无法还原，已保留在 {saved}") from exc
+                    else:
+                        mosaic_path.unlink(missing_ok=True)
+                    raise
+        finally:
+            for temp, _ in staged:
+                temp.unlink(missing_ok=True)
+            if backup:
+                backup.unlink(missing_ok=True)
         return mosaic_path, clean_path
 
-    def _on_bg_export_done(self, mosaic_name: str, clean_name: str):
-        self._bg_futures = [f for f in self._bg_futures if not f.done()]
-        rem = len(self._bg_futures)
-        tail = f"（后台还有 {rem} 张写入中）" if rem else ""
-        self._status(f"已导出 {mosaic_name} 与 {clean_name}{tail}")
+    def _record_export(self, src: Path, key):
+        self._export_states[src] = key
+        current = self.canvas.src_path == src
+        if current:
+            now = self._content_key(self.canvas._state())
+        else:
+            saved = self._edits.get(src)
+            now = self._content_key(saved[0] if saved else None)
+        if key == now and not (current and self.canvas._active):
+            self._exported.add(src)
+            if current:
+                self.canvas._dirty = False
+        else:
+            self._exported.discard(src)
+            if src in self._empty_history:
+                self._edits[src] = self._empty_history.pop(src)
+
+    def _on_bg_export_done(self, future: Future):
+        job = self._bg_futures.pop(future, None)
+        if job is None:  # 切图组或退出前已主动等待并结算
+            return
+        src, key = job
+        try:
+            mp, cp = future.result()
+        except Exception as exc:
+            self._status(f"导出失败：{src.name}")
+            QMessageBox.critical(self, APP_NAME, f"后台导出失败：\n{src.name}：{exc}")
+        else:
+            self._record_export(src, key)
+            tail = "（后续修改尚未导出）" if src not in self._exported else ""
+            second = f" 与 {cp.parent.name}/{cp.name}" if cp else ""
+            self._status(f"已导出 {mp.parent.name}/{mp.name}{second}{tail}")
+        self._refresh_file_badge(self._file_rows[src])
+        self.lbl_count.setText(f"已导出 {len(self._exported)} / {len(self.files)} 张")
 
     def _flush_bg_exports(self):
-        if not self._bg_futures:
-            return
-        for f in list(self._bg_futures):
-            try:
-                f.result()
-            except Exception:
-                pass
-        self._bg_futures.clear()
+        for future in list(self._bg_futures):
+            self._on_bg_export_done(future)
 
     def export_current(self):
         if self.index < 0 or self.canvas.base_img is None:
             self._status("先打开一张图片")
             return
+        if self.canvas._active is not None or self.canvas._rect_start is not None:
+            self._status("请先完成当前笔画或框选")
+            return
         self._save_current_edit()
         src = self.files[self.index]
+        try:
+            if src in self._source_stamps and drafts.stamp(src) != self._source_stamps[src]:
+                raise ValueError("原图已变化，请先恢复原图或重新打开。")
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, f"无法导出 {src.name}\n{exc}")
+            return
+        # 同一文件串行保存，旧任务不能覆盖新版本。连续快速保存时限制待编码大图数量。
+        for pending, (other, _) in list(self._bg_futures.items()):
+            if other == src or pending.done():
+                self._on_bg_export_done(pending)
+        if len(self._bg_futures) >= self._export_workers:
+            self._on_bg_export_done(next(iter(self._bg_futures)))
         out_dir = self._out_dir(src)
         has_alpha = self.canvas.src_has_alpha
-        mosaic_qimg = self.canvas.render_full(include_mosaic=True)
-        if mosaic_qimg is None:
+        try:
+            mosaic_qimg, clean_qimg = self.canvas.export_pair(self.masked_only)
+        except (RuntimeError, MemoryError) as exc:
+            QMessageBox.warning(self, APP_NAME, f"无法导出图片\n{exc}")
             return
-        clean_qimg = self.canvas.render_full(include_mosaic=False) if self.canvas.has_visible_texts() else None
 
-        # PNG 压缩与写盘丢给后台线程池，主界面 ~5ms 内立刻响应并切下一张
-        def _worker():
-            mp, cp = self._encode_and_write_job(src, out_dir, mosaic_qimg, clean_qimg, has_alpha)
-            self._bg_export_done.emit(mp.name, cp.name)
-            return mp, cp
-
-        fut = self._export_pool.submit(_worker)
-
-        def _check(f: Future):
-            exc = f.exception()
-            if exc is not None:
-                self._bg_export_error.emit(f"{src.name}：{exc}")
-
-        fut.add_done_callback(_check)
-        self._bg_futures.append(fut)
-
-        self.canvas._dirty = False
-        self._exported.add(src)
-        self._refresh_file_badges()
-        self.lbl_count.setText(f"已导出 {len(self._exported)} / {len(self.files)} 张")
+        saved = self._edits.get(src)
+        key = self._content_key(saved[0] if saved else None)
+        fut = self._export_pool.submit(
+            self._encode_and_write_job, src, out_dir, mosaic_qimg, clean_qimg, has_alpha,
+            self._output_names[src], self.masked_only, self._file_rows,
+        )
+        self._bg_futures[fut] = (src, key)
+        fut.add_done_callback(self._bg_export_done.emit)
+        self._refresh_file_badge(self.index)
         self._status(f"正在后台保存 {src.name}…")
 
         if self.ck_auto.isChecked() and self.index + 1 < len(self.files):
-            self._load_index(self.index + 1)
+            self.next_image()
 
     def open_batch_export(self):
         if not self.files:
             self._status("先打开一组图片")
+            return
+        if self.canvas._active is not None or self.canvas._rect_start is not None:
+            self._status("请先完成当前笔画或框选")
             return
         self._flush_bg_exports()
         self._save_current_edit()
         self._refresh_file_badges()
         dlg = BatchExportDialog(self)
         dlg.exec()
+        dlg.deleteLater()
 
-    def export_batch_paths(self, targets: list[Path], on_progress=None) -> tuple[int, list[str], Path | None]:
+    def export_batch_paths(self, targets: list[Path], on_progress=None, stop_requested=None) -> tuple[int, list[str], Path | None]:
         """流水线 + 多核并行批量导出：主线程只做局部快速合成，PNG 压缩与写盘多核并发。"""
         self._flush_bg_exports()
         self._save_current_edit()
@@ -3500,63 +6178,70 @@ class MainWindow(QMainWindow):
         ok = 0
         errs: list[str] = []
         last_dir: Path | None = None
-        futures: dict[Future, Path] = {}
-        cur_path = self.files[self.index] if 0 <= self.index < len(self.files) else None
+        pending: dict[Future, tuple[Path, tuple | None]] = {}
+        processed = 0
 
-        # 1. 提交所有任务（未编辑图直接丢线程池；已编辑图局部重建合成后立刻丢线程池并发压缩写盘）
-        for path in targets:
-            out_dir = self._out_dir(path)
-            try:
-                is_cur = (cur_path == path and self.canvas.base_img is not None)
-                saved = self._edits.get(path)
-                if not is_cur and saved is None:
-                    fut = self._export_pool.submit(
-                        self._encode_and_write_job, path, out_dir, None, None, False
-                    )
-                    futures[fut] = path
-                    continue
-
-                if is_cur:
-                    canvas = self.canvas
-                else:
-                    img = _open_image_oriented(path)
-                    off.set_image(img, path, offscreen=True)
-                    off.restore_edit_state(saved, offscreen=True)
-                    canvas = off
-
-                mosaic_qimg = canvas.render_full(include_mosaic=True)
-                if mosaic_qimg is None:
-                    raise RuntimeError("渲染带马赛克版失败")
-                clean_qimg = canvas.render_full(include_mosaic=False) if canvas.has_visible_texts() else None
-                fut = self._export_pool.submit(
-                    self._encode_and_write_job, path, out_dir, mosaic_qimg, clean_qimg, canvas.src_has_alpha
-                )
-                futures[fut] = path
-                QApplication.processEvents()
-            except Exception as e:
-                errs.append(f"{path.name}：{e}")
-
-        # 2. 按完成顺序收集结果并更新进度
-        done_cnt = len(errs)
-        for fut in as_completed(futures):
-            path = futures[fut]
-            done_cnt += 1
+        def progress(path):
+            nonlocal processed
+            processed += 1
             if on_progress:
-                on_progress(done_cnt, path.name)
-            try:
-                mosaic_path, _clean_path = fut.result()
-                last_dir = mosaic_path.parent
-                self._exported.add(path)
-                if cur_path == path:
-                    self.canvas._dirty = False
-                ok += 1
-            except Exception as e:
-                errs.append(f"{path.name}：{e}")
+                on_progress(processed, path.name)
 
-        off.deleteLater()
+        def collect_ready():
+            nonlocal ok, last_dir
+            done, _ = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+            for future in done:
+                path, key = pending.pop(future)
+                try:
+                    mosaic_path, _ = future.result()
+                    last_dir = mosaic_path.parent.parent
+                    self._record_export(path, key)
+                    ok += 1
+                except Exception as exc:
+                    errs.append(f"{path.name}：{exc}")
+                progress(path)
+            QApplication.processEvents()
+
+        # 限制在途图片数量，让合成和编码重叠执行，避免整组原尺寸图像同时驻留内存。
+        try:
+            for path in dict.fromkeys(targets):
+                while len(pending) >= self._export_workers:
+                    collect_ready()
+                if stop_requested:
+                    QApplication.processEvents()
+                    if stop_requested():
+                        break
+                try:
+                    if path in self._source_stamps and drafts.stamp(path) != self._source_stamps[path]:
+                        raise ValueError("原图已变化，为避免遮挡错位已跳过")
+                    saved = self._edits.get(path)
+                    key = self._content_key(saved[0] if saved else None)
+                    mosaic_qimg = clean_qimg = None
+                    has_alpha = False
+                    if key is not None:
+                        if path == self.canvas.src_path:
+                            canvas = self.canvas
+                        else:
+                            off.set_image(_open_image_oriented(path), path, offscreen=True)
+                            off.restore_edit_state(saved, offscreen=True)
+                            canvas = off
+                        mosaic_qimg, clean_qimg = canvas.export_pair(self.masked_only)
+                        has_alpha = canvas.src_has_alpha
+                    fut = self._export_pool.submit(
+                        self._encode_and_write_job, path, self._out_dir(path), mosaic_qimg, clean_qimg,
+                        has_alpha, self._output_names[path], self.masked_only, self._file_rows,
+                    )
+                    pending[fut] = (path, key)
+                except Exception as exc:
+                    errs.append(f"{path.name}：{exc}")
+                    progress(path)
+            while pending:
+                collect_ready()
+        finally:
+            off.deleteLater()
         self._refresh_file_badges()
         self.lbl_count.setText(f"已导出 {len(self._exported)} / {len(self.files)} 张")
-        self._status(f"批量导出完成：成功 {ok} / {len(targets)} 张")
+        self._status(f"批量导出已结束，成功 {ok} / {len(targets)} 张")
         return ok, errs, last_dir
 
     # ---------------------------------------------------------------- 拖放
@@ -3566,6 +6251,11 @@ class MainWindow(QMainWindow):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
+        urls = e.mimeData().urls()
+        if len(urls) == 1 and urls[0].toLocalFile().lower().endswith(drafts.SUFFIX):
+            self._read_draft(Path(urls[0].toLocalFile()))
+            e.acceptProposedAction()
+            return
         files: list[Path] = []
         dropped_dir: Path | None = None
         for url in e.mimeData().urls():
@@ -3580,10 +6270,11 @@ class MainWindow(QMainWindow):
             target_dir = dropped_dir or files[0].parent
             if not self._confirm_switch_folder():
                 return
+            if not self.load_files(files):
+                return
             self._cur_dir = target_dir
             self._last_open_dir = str(target_dir)
             self._schedule_save()
-            self.load_files(files)
             self._refresh_folders(target_dir)
         else:
             self._status("没有找到支持的图片")
@@ -3602,7 +6293,9 @@ class MainWindow(QMainWindow):
             "blur_r": int(round(self.canvas.blur_r)),
             "feather": int(self.canvas.feather),
             "text_style": dict(self.canvas.text_style),
+            "word_favorites": sorted(self.word_favorites),
             "auto_next": bool(self.ck_auto.isChecked()),
+            "masked_only": self.masked_only,
             "output_root": str(self.output_root) if self.output_root else "",
             "last_open_dir": self._last_open_dir,
             "window_size": [self.width(), self.height()],
@@ -3632,12 +6325,16 @@ class MainWindow(QMainWindow):
 
         self._loading_settings = True
         try:
+            saved = data.get("word_favorites")
+            if isinstance(saved, list):
+                self.word_favorites = {key for key in saved if isinstance(key, str) and key in BY_JA}
             # 打码参数
             fx = data.get("effect")
-            if fx in ("pixel", "blur"):
+            if fx in ("pixel", "blur", "black"):
                 self.canvas.effect = fx
                 self.b_pixel.setChecked(fx == "pixel")
                 self.b_blur.setChecked(fx == "blur")
+                self.b_black.setChecked(fx == "black")
 
             for key, sl, sp, attr, cast in (
                 ("brush", self.sl_brush, self.sp_brush, "brush", int),
@@ -3660,29 +6357,68 @@ class MainWindow(QMainWindow):
             # 文字默认样式
             ts = data.get("text_style")
             if isinstance(ts, dict):
-                allowed = set(self.canvas.text_style.keys())
-                clean = {k: v for k, v in ts.items() if k in allowed}
+                clean = {}
+                limits = {"size": (8, 400), "chars": (1, 80), "spacing": (65, 200), "tilt": (0, 35),
+                          "scale_x": (.1, 10), "scale_y": (.1, 10), "heart_size": (40, 250),
+                          "stroke_w": (0, 20), "bubble_w": (0, 40), "bubble_pad": (0, 200)}
+                for key, default in self.canvas.text_style.items():
+                    val = ts.get(key)
+                    if key in limits:
+                        lo, hi = limits[key]
+                        if type(val) not in (int, float) or not lo <= val <= hi:
+                            continue
+                        clean[key] = int(val) if type(default) is int else float(val)
+                    elif isinstance(val, type(default)):
+                        clean[key] = val
                 self.canvas.set_default_text_style(**clean)
                 cur = self.canvas.text_style
                 widgets = (self.cb_font, self.sp_size, self.sp_chars, self.ck_bold,
-                           self.sp_stroke, self.cb_bubble, self.cb_tail, self.b_h, self.b_v)
+                           self.sp_stroke, self.cb_bubble, self.cb_tail, self.b_h, self.b_v,
+                           self.cb_fill, self.cb_heart_style, self.sp_heart_size, self.b_heart_end,
+                           self.sp_scale_x, self.sp_scale_y, self.ck_hand, self.ck_accents,
+                           self.ck_ink, self.sp_tilt, self.sp_spacing)
                 for w in widgets:
                     w.blockSignals(True)
                 self.cb_font.setCurrentFont(QFont(str(cur.get("family", "SimHei"))))
                 self.sp_size.setValue(max(8, min(400, int(round(float(cur.get("size", 40)))))))
                 self.sp_chars.setValue(max(1, min(80, int(cur.get("chars", 10)))))
                 self.ck_bold.setChecked(bool(cur.get("bold", True)))
+                self.ck_hand.setChecked(bool(cur.get("hand", False)))
+                self.ck_ink.setChecked(bool(cur.get("brush_ink", False)))
+                self.ck_ink.setEnabled(self.ck_hand.isChecked())
+                self.ck_accents.setChecked(bool(cur.get("accents", False)))
+                self.sp_tilt.setEnabled(self.ck_hand.isChecked())
+                self.sp_tilt.setValue(cur["tilt"])
+                self.sp_spacing.setValue(cur["spacing"])
                 self.sp_stroke.setValue(max(0, min(20, int(round(float(cur.get("stroke_w", 3)))))))
                 self.cb_bubble.setCurrentIndex(max(0, self.cb_bubble.findData(cur.get("bubble", "none"))))
                 self.cb_tail.setCurrentIndex(max(0, self.cb_tail.findData(cur.get("tail", "bl"))))
                 vert = bool(cur.get("vertical", False))
                 self.b_v.setChecked(vert)
                 self.b_h.setChecked(not vert)
+                self.cb_fill.setCurrentIndex(max(0, self.cb_fill.findData(cur.get("fill_mode", "solid"))))
+                self.cb_heart_style.setCurrentIndex(
+                    max(0, self.cb_heart_style.findData(cur.get("heart_style", "emoji"))))
+                try:
+                    hs = int(round(float(cur.get("heart_size", 100))))
+                except (TypeError, ValueError):
+                    hs = 100
+                self.sp_heart_size.setValue(max(40, min(250, hs)))
+                self.b_heart_end.setChecked(bool(cur.get("heart_end", False)))
+                for sp, key in ((self.sp_scale_x, "scale_x"), (self.sp_scale_y, "scale_y")):
+                    try:
+                        pct = int(round(float(cur.get(key, 1.0)) * 100))
+                    except (TypeError, ValueError):
+                        pct = 100
+                    sp.setValue(max(sp.minimum(), min(sp.maximum(), pct)))
                 self.lbl_chars.setText("每列字数" if vert else "每行字数")
                 for w in widgets:
                     w.blockSignals(False)
 
             # 导出与目录
+            self.export_mode.blockSignals(True)
+            self.export_mode.setCurrentIndex(1 if data.get("masked_only") is True else 0)
+            self.export_mode.blockSignals(False)
             if "auto_next" in data:
                 self.ck_auto.blockSignals(True)
                 self.ck_auto.setChecked(bool(data["auto_next"]))
@@ -3690,12 +6426,16 @@ class MainWindow(QMainWindow):
             out_s = data.get("output_root") or ""
             if isinstance(out_s, str) and out_s and Path(out_s).is_dir():
                 self.output_root = Path(out_s)
-                self.lbl_out.setText(f"输出到：{self.output_root}")
+                self.lbl_out.setText(f"输出到：{self.output_root}（{MOSAIC_SUBDIR}/ · {CLEAN_SUBDIR}/）")
                 self.b_out_reset.setEnabled(True)
             last_d = data.get("last_open_dir") or ""
             if isinstance(last_d, str) and last_d and Path(last_d).is_dir():
                 self._last_open_dir = last_d
-                QTimer.singleShot(0, lambda d=Path(last_d): self._refresh_folders(d, prefill_only=True))
+                self._prefill_timer = QTimer(self)
+                self._prefill_timer.setSingleShot(True)
+                self._prefill_timer.timeout.connect(
+                    lambda: self._refresh_folders(Path(last_d), prefill_only=True) if not self.files else None)
+                self._prefill_timer.start(0)
 
             # 窗口大小
             ws = data.get("window_size")
@@ -3730,19 +6470,37 @@ class MainWindow(QMainWindow):
             return
         self._flush_bg_exports()
         self._export_pool.shutdown(wait=False)
+        self._cancel_folder_request()
+        self._thumb_pool.shutdown(wait=False, cancel_futures=True)
         self._thumb_timer.stop()
         self._save_timer.stop()
         self._save_settings()
         super().closeEvent(e)
 
+    def _fit_split(self):
+        """左右面板精确占固定宽度，剩余宽度全部给画布，避免 QSplitter 按 sizeHint 留出空白槽位。"""
+        split = getattr(self, "split", None)
+        if split is None or self._focus_view:
+            return
+        total = split.width()
+        if total <= 0:
+            total = self.width()
+        if total <= LEFT_PANEL_W + RIGHT_PANEL_W + 2:
+            return
+        want = [LEFT_PANEL_W, total - LEFT_PANEL_W - RIGHT_PANEL_W - 2, RIGHT_PANEL_W]
+        if list(split.sizes()) != want:
+            split.setSizes(want)
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._fit_split()
         if self.empty.isVisible():
             self.empty.setGeometry(self.canvas.rect())
         self._sync_zoom_label()
 
     def showEvent(self, e):
         super().showEvent(e)
+        self._fit_split()
         self.empty.setGeometry(self.canvas.rect())
         if not self.files:
             self.empty.show()
@@ -3766,12 +6524,23 @@ def _build_qss() -> str:
         p.drawPolygon(QPolygonF(pts))
         p.end()
         img.save(str(path), "PNG")
-    return QSS.replace("__UP__", up_p.as_posix()).replace("__DOWN__", dn_p.as_posix())
+    check_p = d / "check.png"
+    check = QImage(16, 16, QImage.Format_ARGB32_Premultiplied)
+    check.fill(Qt.transparent)
+    p = QPainter(check)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(Qt.white, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.drawPolyline(QPolygonF([QPointF(3, 8), QPointF(6.5, 11.5), QPointF(13, 4.5)]))
+    p.end()
+    check.save(str(check_p), "PNG")
+    return (QSS.replace("__UP__", up_p.as_posix()).replace("__DOWN__", dn_p.as_posix())
+               .replace("__CHECK__", check_p.as_posix())) + ui.STYLE
 
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    load_bundled_fonts()          # 注册 fonts/ 目录里的内置手写 / 卡通字体（SIL OFL）
     app.setStyle("Fusion")
     app.setStyleSheet(_build_qss())
     for icon_p in (APP_DIR / "app_icon.ico", RES_DIR / "app_icon.ico"):
@@ -3783,7 +6552,9 @@ def main():
 
     # 支持直接把图片或文件夹拖到「打码工坊.exe」图标上打开
     args = [Path(a) for a in sys.argv[1:] if a and not a.startswith("-")]
-    if args:
+    if len(args) == 1 and args[0].name.lower().endswith(drafts.SUFFIX):
+        win._read_draft(args[0])
+    elif args:
         files: list[Path] = []
         target_dir: Path | None = None
         for p in args:

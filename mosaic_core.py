@@ -19,17 +19,20 @@ PNG_TEXT_TYPES = {b"tEXt", b"zTXt", b"iTXt"}
 class Stroke:
     """一笔打码或擦除。points 使用原图像素坐标；shape='rect' 时为对角两点。"""
 
-    effect: str = "pixel"                 # "pixel" 块状马赛克 / "blur" 高斯模糊 / "erase" 橡皮擦
-    points: list[tuple[float, float]] = field(default_factory=list)
+    effect: str = "pixel"                 # "pixel" 块状马赛克 / "blur" 高斯模糊 / "black" 羽化黑幕（纯黑遮罩）/ "erase" 橡皮擦
+    points: list[tuple[float, float]] | tuple[tuple[float, float], ...] = field(default_factory=list)
     radius: float = 20.0                  # 笔刷半径（原图像素）
     block: int = 12                       # 块大小，仅 pixel 有效
     blur: float = 16.0                    # 模糊半径，仅 blur 有效
     feather: float = 0.0                  # 羽化 0~100%（笔刷/框选边缘柔和程度）
     shape: str = "free"                   # "free" 自由涂抹 / "rect" 矩形框选
+    # 黑幕的目标中心、宽高和顺时针角度。保留原始笔迹，反复调整不会逐次损失画质。
+    placement: tuple[float, float, float, float, float] | None = None
 
     def copy(self) -> "Stroke":
-        return Stroke(self.effect, list(self.points), self.radius, self.block, self.blur,
-                      self.feather, self.shape)
+        points = self.points if isinstance(self.points, tuple) else list(self.points)
+        return Stroke(self.effect, points, self.radius, self.block, self.blur,
+                      self.feather, self.shape, self.placement)
 
 
 # --------------------------------------------------------------------------- PNG 元数据
