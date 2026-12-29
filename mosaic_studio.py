@@ -58,10 +58,12 @@ import mosaic_core as core
 import mosaic_comic as comic
 import mosaic_lettering as lettering
 import mosaic_manga as manga
-from mosaic_manga_gallery import Gallery as MangaGallery
+from mosaic_manga_gallery import Gallery as MangaGallery, InkControls
 from mosaic_word_picker import choose_word
 from mosaic_words import BY_JA, WRITINGS
 import mosaic_accents as hearts
+import mosaic_ink as ink
+import mosaic_glyphs as glyphs
 import mosaic_drafts as drafts
 import mosaic_ui as ui
 from mosaic_engine import MosaicEngine, pil_to_premul, qimage_to_pil
@@ -78,7 +80,7 @@ APP_DIR = (
 RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
 
 APP_NAME = "打码工坊"
-WINDOW_TITLE = f"{APP_NAME} · 拟声词版"
+WINDOW_TITLE = f"{APP_NAME} · 日漫手写版"
 LEFT_PANEL_W = 236     # 左侧文件栏固定宽度
 RIGHT_PANEL_W = 316    # 右侧属性面板固定宽度
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -510,7 +512,7 @@ HEART_STYLES = [("彩色立体", "emoji"), ("单色实心", "flat"), ("空心描
                 ("跟随字色", "follow"), ("手绘 ♥ ♡", "sketch")]
 HEART_COLORS = ["#FF2D55", "#FF6B9D", "#FF8A00", "#FFD400", "#B06BFF", "#4DA3FF", "#3DDC84"]
 # 这些符号不交给字体画（字体/emoji 只能出单色），统一改画矢量彩色爱心
-HEART_CHARS = set("♥♡❤💕💗💖💓💞💘💝💟❣💔🧡💛💚💙💜🖤🤍🩷🩵🩶")
+HEART_CHARS = glyphs.HEART_CHARS
 
 
 def heart_path(cx: float, cy: float, size: float) -> QPainterPath:
@@ -598,7 +600,8 @@ class StrokeTextItem(QGraphicsItem):
                  heart_size=100, scale_x=1.0, scale_y=1.0,
                  fit_box=False, box_w=0.0, box_h=0.0, hand=False, accents=False,
                  tilt=13, spacing=100, brush_ink=False, accent_edits=hearts.DEFAULT,
-                 manga_style="", manga_amount=100, manga_marks=True, manga_palette="original"):
+                 manga_style="", manga_amount=100, manga_marks=True, manga_palette="original",
+                 ink_kind="auto", ink_flow="auto", ink_seed=0, glyph_edits=()):
         super().__init__()
         self.text = text
         self.family = family
@@ -624,6 +627,10 @@ class StrokeTextItem(QGraphicsItem):
         self.hand = bool(hand)
         self.accents = bool(accents)
         self.brush_ink = bool(brush_ink)
+        self.ink_kind = ink_kind
+        self.ink_flow = ink_flow
+        self.ink_seed = ink_seed
+        self.glyph_edits = glyphs.decode(glyph_edits, text)
         self.manga_style = manga_style
         self.manga_amount = manga_amount
         self.manga_marks = manga_marks
@@ -773,16 +780,29 @@ class StrokeTextItem(QGraphicsItem):
             centered = self.bubble in comic.DIALOGS and not self.vertical
             char_rows, heart_rows = [], []
 
+            def make_heart(cx, cy):
+                return (comic.sketch_heart(cx, cy, heart_d, heart_d)
+                        if self.heart_style == "sketch" else heart_path(cx, cy, heart_d))
+
             def add_heart(cx: float, cy: float, ch: str):
                 nonlocal heart_b
-                hp = (comic.sketch_heart(cx, cy, heart_d, heart_d)
-                      if self.heart_style == "sketch" else heart_path(cx, cy, heart_d))
+                hp = make_heart(cx, cy)
                 heart_paths.append((hp, ch))
                 r = hp.boundingRect()
                 heart_b = r if heart_b.isNull() else heart_b.united(r)
 
             per = max(1, int(per))
-            if self.vertical:
+            if ink.enabled(self):
+                for row, kind, ch, cp in ink.compose(self, tokens, per, font, fm, char_w, heart_d, make_heart):
+                    if kind == "heart":
+                        heart_rows.append(row)
+                        heart_paths.append((cp, ch))
+                        heart_b = heart_b.united(cp.boundingRect())
+                    else:
+                        char_rows.append(row)
+                        path.addPath(cp)
+                        char_paths.append(cp)
+            elif self.vertical:
                 # 竖排：每列最多 per 个字（爱心也占一格），列从右往左
                 cols = self._split_columns_tokens(tokens, per)
                 for ci, col in enumerate(cols):
@@ -804,8 +824,8 @@ class StrokeTextItem(QGraphicsItem):
                             cp = QPainterPath()
                             cp.addText(x, fm.ascent() + top, font, ch)
                             if self.hand:
-                                ink = cp.boundingRect().center()
-                                cp.translate(x + char_w * .5 - ink.x(), top + self.size * .5 - ink.y())
+                                center = cp.boundingRect().center()
+                                cp.translate(x + char_w * .5 - center.x(), top + self.size * .5 - center.y())
                                 cp = comic.hand_glyph(cp, self.size, ri, self.tilt)
                         if styled:
                             cp = manga.shape(cp, ch, len(char_paths), count, self)
@@ -1136,24 +1156,14 @@ class StrokeTextItem(QGraphicsItem):
             outer = sw + 3.0
             rect = body.adjusted(-outer, -outer, outer, outer)
 
-        self._text_path = path
-        self._char_paths = char_paths
-        self._manga_marks = manga.ornaments(self) if styled else []
-        if styled and not path.isEmpty():
-            visual = manga.visual_bounds(self)
-            body = body.united(visual)
-            if not self.fit_box and not visual.isEmpty():
-                # 装饰可能只在字的一侧，保留原文字框的轴心，开关装饰时台词不跳。
-                dx = max(0., rect.left()-visual.left()+2, visual.right()-rect.right()+2)
-                dy = max(0., rect.top()-visual.top()+2, visual.bottom()-rect.bottom()+2)
-                rect = rect.adjusted(-dx, -dy, dx, dy)
+        # 逐字微调发生在整体排版之后。只改一个字时复用排版结果，其他字和爱心不会重排。
+        self._base_layout = path, char_paths, body, rect
+        self._update_letters()
         # 固定文字的排版框和旋转中心。单独拖动爱心不参与重新断行和居中。
         self._inline_hearts = [(p, ch) for p, ch in heart_paths if ch != "accent"]
         self._accent_bases = [p for p, ch in heart_paths if ch == "accent"]
         self._update_accents()
         self._bubble = bubble
-        self._body = body                 # 文字+爱心的实际内容范围（不含手柄留白）
-        self._rect = rect
 
         # 旋转原点固定在框中心；改字号/改字时保持视觉中心不跑
         prev = (self.pos() + self.transformOriginPoint()) if self._init_geom else None
@@ -1161,6 +1171,31 @@ class StrokeTextItem(QGraphicsItem):
         self.setTransformOriginPoint(self._rect.center())
         if prev is not None and (self.rotation() != 0.0 or self.hand or styled or self.bubble in comic.DIALOGS):
             self.setPos(prev - self._rect.center())
+
+    def _update_letters(self):
+        path, char_paths, body, rect = self._base_layout
+        self._text_path, self._char_paths = glyphs.transform(self, path, char_paths)
+        styled = self.manga_style in manga.LOOKS
+        self._manga_marks = manga.ornaments(self) if styled else []
+        visual = manga.visual_bounds(self) if styled else QRectF()
+        if self.glyph_edits:
+            pad = self.stroke_w + .06*self.size + 2
+            visual = visual.united(self._text_path.boundingRect().adjusted(-pad, -pad, pad, pad))
+        if not visual.isEmpty():
+            body = body.united(visual)
+            if not self.fit_box:
+                # 对称扩展选框，保持旋转轴心和未调整文字的位置。
+                dx = max(0., rect.left()-visual.left()+2, visual.right()-rect.right()+2)
+                dy = max(0., rect.top()-visual.top()+2, visual.bottom()-rect.bottom()+2)
+                rect = rect.adjusted(-dx, -dy, dx, dy)
+        self._body, self._rect = body, rect
+
+    def set_glyph_edits(self, edits):
+        if self.glyph_edits != edits:
+            self.prepareGeometryChange()
+            self.glyph_edits = edits
+            self._update_letters()
+            self.update()
 
     def _update_accents(self):
         self._accent_paths = [hearts.adjusted(self, i, p) for i, p in enumerate(self._accent_bases)]
@@ -1299,8 +1334,8 @@ class StrokeTextItem(QGraphicsItem):
                 if self.brush_ink:
                     weight = self.size * .026
             fx = manga.strength(self)
+            weight = ink.ink_weight(self, manga.weight(self, weight) if fx else weight)
             if fx:
-                weight = manga.weight(self, weight)
                 manga.underpaint(painter, self, weight)
             if self.stroke_w > 0:
                 if self.hand and self.brush_ink and not fx:
@@ -1321,17 +1356,17 @@ class StrokeTextItem(QGraphicsItem):
                 painter.setBrush(Qt.NoBrush)
                 multi = self.fill_mode == "multi"
                 for i, cp in enumerate(self._char_paths if multi else [self._text_path]):
-                    ink = QBrush(QColor(MULTI_COLORS[i % len(MULTI_COLORS)])) if multi else self._text_brush()
-                    painter.setPen(QPen(ink, max(.85, self.size * .027 * fx), Qt.SolidLine,
+                    fill = QBrush(QColor(MULTI_COLORS[i % len(MULTI_COLORS)])) if multi else self._text_brush()
+                    painter.setPen(QPen(fill, max(.85, self.size * .027 * fx), Qt.SolidLine,
                                         Qt.RoundCap, Qt.RoundJoin))
                     painter.drawPath(cp)
             elif self.fill_mode == "multi" and self._char_paths:
                 # 逐字多色：每个字单独取色循环
                 for i, cp in enumerate(self._char_paths):
-                    ink = QColor(MULTI_COLORS[i % len(MULTI_COLORS)])
+                    fill = QColor(MULTI_COLORS[i % len(MULTI_COLORS)])
                     if weight:
-                        painter.setPen(QPen(ink, weight, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-                    painter.setBrush(ink)
+                        painter.setPen(QPen(fill, weight, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                    painter.setBrush(fill)
                     painter.drawPath(cp)
             else:
                 brush = self._text_brush()
@@ -1709,11 +1744,11 @@ class StrokeTextItem(QGraphicsItem):
     # ------------------------------------------------------------ 编辑
 
     def set_text(self, text: str):
-        self.text = text
-        self._recalc()
-        self.update()
+        self.set_style(text=text)
 
     def set_style(self, **kw):
+        if "text" in kw and "glyph_edits" not in kw:
+            self.glyph_edits = glyphs.remap(self.glyph_edits, self.text, kw["text"])
         for k, v in kw.items():
             if hasattr(self, k):
                 setattr(self, k, v)
@@ -1734,6 +1769,8 @@ class StrokeTextItem(QGraphicsItem):
             "heart_style": self.heart_style, "heart_size": self.heart_size,
             "hand": self.hand, "accents": self.accents,
             "brush_ink": self.brush_ink,
+            "ink_kind": self.ink_kind, "ink_flow": self.ink_flow, "ink_seed": self.ink_seed,
+            "glyph_edits": self.glyph_edits,
             "accent_edits": self.accent_edits,
             "manga_style": self.manga_style, "manga_amount": self.manga_amount,
             "manga_marks": self.manga_marks, "manga_palette": self.manga_palette,
@@ -1763,6 +1800,8 @@ class StrokeTextItem(QGraphicsItem):
             heart_style=d.get("heart_style", "emoji"),
             hand=d.get("hand", False), accents=d.get("accents", False),
             brush_ink=d.get("brush_ink", False),
+            ink_kind=d.get("ink_kind", "classic"), ink_flow=d.get("ink_flow", "auto"),
+            ink_seed=d.get("ink_seed", 0), glyph_edits=d.get("glyph_edits", ()),
             accent_edits=d.get("accent_edits", hearts.DEFAULT),
             manga_style=d.get("manga_style", ""), manga_amount=d.get("manga_amount", 100),
             manga_marks=d.get("manga_marks", True),
@@ -1840,6 +1879,7 @@ class Canvas(QGraphicsView):
                                heart_end=False, heart_color="#FF2D55",
                                heart_style="emoji", heart_size=100, hand=False, accents=False,
                                tilt=13, spacing=100, brush_ink=False,
+                               ink_kind="auto", ink_flow="auto",
                                scale_x=1.0, scale_y=1.0)
 
         self.img_item: RasterItem | None = None
@@ -3289,6 +3329,8 @@ class MainWindow(QMainWindow):
         self._inline_before = self.canvas._state() if before is None else before
         self._editing = item
         self._edit_before = item.text
+        self._edit_glyphs = item.glyph_edits
+        self._edit_position = item.pos()
         self.inline_edit.blockSignals(True)
         self.inline_edit.setPlainText(item.text)
         self.inline_edit.blockSignals(False)
@@ -3309,7 +3351,13 @@ class MainWindow(QMainWindow):
 
     def _inline_text_changed(self):
         if self._editing is not None:
-            self._editing.set_text(self.inline_edit.toPlainText())
+            # 输入法替换选区时可能先清空原文。始终从进入编辑时的字序映射，
+            # 否则暂时消失的字会连同手动位置一起被永久丢掉。
+            text = self.inline_edit.toPlainText()
+            edits = glyphs.remap(self._edit_glyphs, self._edit_before, text)
+            self._editing.set_style(text=text, glyph_edits=edits)
+            if text == self._edit_before:
+                self._editing.setPos(self._edit_position)
             self.canvas.notify_text_changed(self._editing)
             self._sync_scale_spins(self._editing)
             self._sync_chars_spin(self._editing)
@@ -3342,7 +3390,8 @@ class MainWindow(QMainWindow):
             self.canvas.snapshot(self._inline_before)
         self._inline_before = None
         if cancel:
-            item.set_text(self._edit_before)
+            item.set_style(text=self._edit_before, glyph_edits=self._edit_glyphs)
+            item.setPos(self._edit_position)
             if self._edit_before.strip() == "":
                 self._drop_text(item)          # 取消新建 → 不留空图元
             else:
@@ -3367,6 +3416,12 @@ class MainWindow(QMainWindow):
         self.canvas.setFocus()
 
     def eventFilter(self, obj, ev):
+        if obj is getattr(self, "txt_content", None):
+            if ev.type() == QEvent.FocusIn:
+                item = self.canvas.selected_text()
+                self._panel_before = (item, item.text, item.glyph_edits) if item else None
+            elif ev.type() == QEvent.FocusOut:
+                self._panel_before = None
         if obj is getattr(self, "inline_edit", None):
             if ev.type() == QEvent.KeyPress:
                 if ev.key() in (Qt.Key_Return, Qt.Key_Enter) and \
@@ -3861,13 +3916,15 @@ class MainWindow(QMainWindow):
         self.txt_content = QPlainTextEdit()
         self.txt_content.setPlaceholderText("在这里输入要嵌的文字…（也可双击画布上的文字直接改）")
         self.txt_content.setFixedHeight(52)
+        self._panel_before = None
+        self.txt_content.installEventFilter(self)
         self.txt_content.textChanged.connect(self._apply_text)
         tl.addWidget(self.txt_content)
         row_hand = QHBoxLayout()
         row_hand.setSpacing(5)
         self.ck_hand = QCheckBox("错落手写")
         self.ck_ink = QCheckBox("手绘笔触")
-        self.ck_ink.setToolTip("开启错落手写后可用。给笔画加上提按和弧度，部分字与标点使用手绘字形。")
+        self.ck_ink.setToolTip("开启后可以选择笔型与排版。词库中的字采用手绘笔画，其他文字沿用所选字体并加入提按。")
         self.ck_ink.setEnabled(False)
         self.ck_accents = QCheckBox("点缀爱心")
         self.ck_accents.setToolTip("文字旁添加三颗小爱心。点选任一颗即可单独移动、缩放或隐藏。")
@@ -3875,11 +3932,15 @@ class MainWindow(QMainWindow):
             check.toggled.connect(self._apply_text)
             row_hand.addWidget(check)
         tl.addLayout(row_hand)
+        self.ink_controls = InkControls(compact=True)
+        self.ink_controls.changed.connect(self._change_ink)
+        self.ink_controls.hide()
+        tl.addWidget(self.ink_controls)
         row_art = QHBoxLayout()
         row_art.setSpacing(5)
         self.sp_tilt, self.sp_spacing = QSpinBox(), QSpinBox()
         self.sp_tilt.setToolTip("错落手写时，每个字向左右倾斜的最大角度")
-        self.sp_spacing.setToolTip("竖排调字间距，横排调行间距。100% 为默认间距。")
+        self.sp_spacing.setToolTip("新笔型横竖排都能调整字距。普通字和旧版笔触在横排时调行距，竖排时调字距。")
         for name, spin, lo, hi, val, suffix in (
                 ("倾斜", self.sp_tilt, 0, 35, 13, "°"), ("间距", self.sp_spacing, 65, 200, 100, "%")):
             spin.setRange(lo, hi)
@@ -3892,6 +3953,13 @@ class MainWindow(QMainWindow):
         self.sp_tilt.setEnabled(False)
         self.ck_hand.toggled.connect(self.sp_tilt.setEnabled)
         self.ck_hand.toggled.connect(self.ck_ink.setEnabled)
+        self.b_letters = QPushButton("逐字调整")
+        self.b_letters.setObjectName("mini")
+        self.b_letters.setFixedHeight(27)
+        self.b_letters.setToolTip("单独拖动、缩放和旋转一个字，整句仍可编辑。")
+        self.b_letters.setEnabled(False)
+        self.b_letters.clicked.connect(self._edit_letters)
+        row_art.addWidget(self.b_letters)
         tl.addLayout(row_art)
         tl.addWidget(self._build_accent_panel())
 
@@ -4344,6 +4412,8 @@ class MainWindow(QMainWindow):
         lettering = bool(c.scene().selectedItems())
         if not lettering:
             self._sync_manga_panel(None)
+            self.ink_controls.hide()
+            self.b_letters.setEnabled(False)
             self.accent_panel.hide()
             self._show_accent_actions(False)
         selected = bool(c.mask_editor.selected or lettering)
@@ -4791,6 +4861,7 @@ class MainWindow(QMainWindow):
 
     def _sync_style_panel(self, item):
         """把选中文字的属性同步到右侧控件（不触发回写）。"""
+        self._panel_before = (item, item.text, item.glyph_edits) if self.txt_content.hasFocus() else None
         widgets = (self.txt_content, self.cb_font, self.sp_size, self.sp_chars,
                    self.ck_bold, self.sp_stroke, self.sp_rot, self.cb_bubble,
                    self.cb_tail, self.b_h, self.b_v, self.cb_fill,
@@ -4823,6 +4894,9 @@ class MainWindow(QMainWindow):
         self.ck_hand.setChecked(item.hand)
         self.ck_ink.setChecked(item.brush_ink)
         self.ck_ink.setEnabled(item.hand)
+        self.ink_controls.load(item.ink_kind, item.ink_flow, item.ink_seed)
+        self.ink_controls.setVisible(item.hand and item.brush_ink)
+        self.b_letters.setEnabled(bool(item._char_paths))
         self.ck_accents.setChecked(item.accents)
         self.sp_tilt.setEnabled(item.hand)
         self.sp_tilt.setValue(item.tilt)
@@ -4927,6 +5001,39 @@ class MainWindow(QMainWindow):
             self.ck_manga_marks.blockSignals(False)
             self.sp_manga_amount.blockSignals(False)
 
+    def _edit_letters(self):
+        c = self.canvas
+        self._close_editor_on_view_change()
+        c.finish_accent()
+        item = c.selected_text()
+        if not item or not item._char_paths:
+            return
+        dialog = glyphs.LetterDialog(self, item)
+        try:
+            if dialog.exec() != QDialog.Accepted or dialog.item.glyph_edits == item.glyph_edits:
+                return
+            c.snapshot()
+            item.set_glyph_edits(dialog.item.glyph_edits)
+            c.notify_text_changed(item)
+            self._dirty()
+            self._status("已应用逐字排版。Ctrl+Z 可撤销本次调整。")
+        finally:
+            dialog.deleteLater()
+            c.setFocus()
+
+    def _change_ink(self):
+        item = self.canvas.selected_text()
+        if not item or not item.hand or not item.brush_ink:
+            return
+        self._modify_manga(**self.ink_controls.options())
+        self.canvas.set_default_text_style(ink_kind=item.ink_kind, ink_flow=item.ink_flow)
+        self._schedule_save()
+        if ink.enabled(item):
+            pen, flow = ink.profile(item)
+            self._status(f"{ink.PENS[pen]}  ·  {ink.FLOWS[flow]}  ·  笔迹 {item.ink_seed+1:02d}    Ctrl+Z 可撤销")
+        else:
+            self._status("已切换为旧版笔触与排版")
+
     def _modify_manga(self, **changes):
         c = self.canvas
         item = c.selected_text()
@@ -4969,7 +5076,8 @@ class MainWindow(QMainWindow):
                 gallery._use_word(word)
             if gallery.exec() == QDialog.Accepted and gallery.choice:
                 self._comic_preset(gallery.choice, phrase=gallery.phrase(), vertical=gallery.vertical,
-                                   palette=gallery.palette_key, new_layer=from_library)
+                                   palette=gallery.palette_key, new_layer=from_library,
+                                   ink_options=gallery.ink_controls.options())
         finally:
             if gallery is not None:
                 gallery.deleteLater()
@@ -4999,7 +5107,8 @@ class MainWindow(QMainWindow):
         points = (center + QPointF(dx * x / 4, dy * y / 4) for y in offsets for x in offsets)
         return min(points, key=score) + item.transformOriginPoint() - box.center()
 
-    def _comic_preset(self, kind, *, phrase=None, vertical=None, palette=None, new_layer=False):
+    def _comic_preset(self, kind, *, phrase=None, vertical=None, palette=None, new_layer=False,
+                      ink_options=None):
         """有选区时就地换样式；空白处插入示例。散落的心每颗都是独立图层。"""
         c = self.canvas
         if c.base_img is None:
@@ -5052,7 +5161,10 @@ class MainWindow(QMainWindow):
             size = current.size if current else max(8, min(400, round(unit * min(.12, .81/per))))
             if palette is None:
                 palette = current.manga_palette if current and current.manga_style else "original"
-            style = manga.preset(kind, size, vertical, palette)
+            if ink_options is None and current and (current.brush_ink or current.manga_style):
+                ink_options = dict(ink_kind=current.ink_kind, ink_flow=current.ink_flow,
+                                   ink_seed=current.ink_seed)
+            style = manga.preset(kind, size, vertical, palette, **(ink_options or {}))
             if current:
                 item = current
                 anchor = item._scene_center()
@@ -5065,7 +5177,7 @@ class MainWindow(QMainWindow):
                 item = StrokeTextItem(text=text, size=size, chars=per, bubble_w=0, **style)
                 at = self._sound_anchor(item, visible) if new_layer or phrase in WRITINGS else center
                 insert(item, at)
-            tip = f"已套用「{selected.name}」。双击改字，点 ‹ › 换款，可调强度或关闭装饰。"
+            tip = f"已套用「{selected.name}」。双击改字，点 ‹ › 换款，可在「文字」里换笔型、排版和笔迹。"
         else:
             sample = {"mist": "抱歉，\n花了这么久，\n我回来的时候\n有点迷路了，\n哈哈",
                       "speech": "正好，\n我也想让内务部\n看看这个呢~", "pink": "哦？"}[kind]
@@ -5294,6 +5406,7 @@ class MainWindow(QMainWindow):
 
     def _apply_text(self):
         item = self.canvas.selected_text()
+        self.ink_controls.setVisible(bool(item and self.ck_hand.isChecked() and self.ck_ink.isChecked()))
         text = self.txt_content.toPlainText()
         vertical = self.b_v.isChecked()
         bubble = self.cb_bubble.currentData() or "none"
@@ -5327,7 +5440,11 @@ class MainWindow(QMainWindow):
                     k = new_sz / old_sz
                     item.box_w = max(6.0, min(20000.0, float(item.box_w) * k))
                     item.box_h = max(6.0, min(20000.0, float(item.box_h) * k))
+            if self._panel_before and self._panel_before[0] is item and item.text != text:
+                _, original, edits = self._panel_before
+                style["glyph_edits"] = glyphs.remap(edits, original, text)
             item.set_style(text=text, **style)
+            self.b_letters.setEnabled(bool(item._char_paths))
             self._sync_accent_panel(item)
             self.canvas.notify_text_changed(item)
             self._sync_scale_spins(item)      # 方框模式下改字/改字号会改变自动拉伸比例，刷新数字
@@ -6363,6 +6480,9 @@ class MainWindow(QMainWindow):
                           "stroke_w": (0, 20), "bubble_w": (0, 40), "bubble_pad": (0, 200)}
                 for key, default in self.canvas.text_style.items():
                     val = ts.get(key)
+                    if (key == "ink_kind" and val not in tuple(ink.PENS)) or (
+                            key == "ink_flow" and val not in tuple(ink.FLOWS)):
+                        continue
                     if key in limits:
                         lo, hi = limits[key]
                         if type(val) not in (int, float) or not lo <= val <= hi:

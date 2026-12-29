@@ -130,8 +130,8 @@ _MANGA_STROKES = {
 }
 
 
-def _sweep(nodes):
-    """将中心线两侧按压力展开，首尾为圆头，转折处用重叠的短笔段衔接。"""
+def samples_along(nodes):
+    """为旧版圆头和手写笔尖提供相同的中心线与压感插值。"""
     samples = []
     for i, (b, c) in enumerate(zip(nodes, nodes[1:])):
         a, d = nodes[max(0, i-1)], nodes[min(len(nodes)-1, i+2)]
@@ -142,6 +142,12 @@ def _sweep(nodes):
             samples.append(tuple(y + .5*t*((z-x) + t*((2*x-5*y+4*z-u) +
                                     t*(-x+3*y-3*z+u))) for x, y, z, u in zip(a, b, c, d)))
     samples.append(nodes[-1])
+    return samples
+
+
+def _sweep(nodes):
+    """将中心线两侧按压力展开，首尾为圆头，转折处用重叠的短笔段衔接。"""
+    samples = samples_along(nodes)
     left, right, angles = [], [], []
     for i, (x, y, width) in enumerate(samples):
         a, b = samples[max(0, i-1)], samples[min(i+1, len(samples)-1)]

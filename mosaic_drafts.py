@@ -10,6 +10,8 @@ import tempfile
 from mosaic_core import Stroke
 import mosaic_accents as hearts
 import mosaic_manga as manga
+import mosaic_ink as ink
+import mosaic_glyphs as glyphs
 
 
 SUFFIX = ".mosaic.json"
@@ -103,6 +105,12 @@ def _decode_edit(page, text_defaults):
         if not isinstance(t, dict):
             raise ValueError("无法读取文字图层")
         t.setdefault("brush_ink", False)
+        t.setdefault("ink_kind", "classic")
+        t.setdefault("ink_flow", "auto")
+        t.setdefault("ink_seed", 0)
+        if not isinstance(t.get("text"), str):
+            raise ValueError("文字图层内容无效")
+        t["glyph_edits"] = glyphs.decode(t.get("glyph_edits", ()), t["text"])
         t.setdefault("manga_style", "")
         t.setdefault("manga_amount", 100)
         t.setdefault("manga_marks", True)
@@ -115,6 +123,10 @@ def _decode_edit(page, text_defaults):
             elif not isinstance(v, type(default)):
                 raise ValueError("文字样式参数无效")
         _number(t["size"], 1, 400)
+        if t["ink_kind"] not in ink.PENS or t["ink_flow"] not in ink.FLOWS:
+            raise ValueError("草稿中的手写笔型或排版方式无效")
+        if type(t["ink_seed"]) is not int or not 0 <= t["ink_seed"] <= ink.MAX_SEED:
+            raise ValueError("草稿中的笔迹编号无效")
         if t["manga_style"] and t["manga_style"] not in manga.LOOKS:
             raise ValueError("无法识别草稿里的日漫字效")
         if t["manga_palette"] not in manga.PALETTES:

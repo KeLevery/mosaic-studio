@@ -11,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image, PngImagePlugin
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtGui import QFocusEvent
 from PySide6.QtTest import QTest
 import mosaic_studio as studio
 
@@ -1249,6 +1250,287 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(c._state(), before)
         c.redo()
         self.assertEqual(c._state(), after)
+
+    def test_ink_dictionary_variants_and_optical_layout(self):
+        ink = studio.ink
+        chars = set("".join(studio.WRITINGS))
+        self.assertEqual({ch for ch in chars if not ink.strokes_for(ch)}, set())
+        for kind in ("soft", "fine", "bold"):
+            for ch in chars:
+                self.assertFalse(ink.outline(ch, kind, 0).isEmpty(), (kind, ch))
+        self.assertNotEqual(ink.outline("ド", "soft", 0), ink.outline("ド", "soft", 1))
+        t = studio.StrokeTextItem(text="ドキドキ", size=78, **studio.manga.preset("pulse", 78, False))
+        original = t._text_path
+        for kind in ("fine", "bold"):
+            t.set_style(ink_kind=kind)
+            self.assertNotEqual(original, t._text_path)
+        for flow in ("straight", "fade", "arc", "rush"):
+            t.set_style(ink_flow=flow, ink_kind="soft")
+            self.assertNotEqual(original, t._text_path)
+        t.set_style(ink_kind="auto", ink_flow="auto", ink_seed=1)
+        self.assertNotEqual(original, t._text_path)
+        t.set_style(ink_seed=0)
+        self.assertEqual(original, t._text_path)
+        for word in ("ぎゅっ", "はぁはぁ", "ドカーン", "きらきら", "淅淅沥沥", "哦？", "去惹"):
+            for vertical in (False, True):
+                for key in studio.manga.LOOKS:
+                    t.set_style(text=word, **studio.manga.preset(key, 78, vertical))
+                    self.assertEqual(len(t._char_paths), len(word))
+                    for i, path in enumerate(t._char_paths):
+                        self.assertTrue(t.content_bounds().contains(path.boundingRect()), (word, key))
+                        if i:
+                            self.assertFalse(path.intersects(t._char_paths[i-1]), (word, key, i))
+
+    def test_ink_wrapping_and_unlisted_text(self):
+        for vertical in (False, True):
+            t = studio.StrokeTextItem(text="ぎゅっ！\nねー", size=72, chars=1,
+                                      **studio.manga.preset("peach", 72, vertical, ink_flow="straight"))
+            boxes = [p.boundingRect() for p in t._char_paths]
+            self.assertEqual(len(boxes), 6)
+            for a, b in ((0, 1), (1, 2), (2, 3), (4, 5)):
+                self.assertTrue(boxes[a].bottom() < boxes[b].top() if vertical else
+                                boxes[a].right() < boxes[b].left())
+            self.assertTrue(boxes[4].right() < boxes[0].left() if vertical else
+                            boxes[4].top() > boxes[0].bottom())
+            t.set_style(text="A♥️ 風\n山", chars=7)
+            self.assertEqual(len(t._char_paths), 3)
+            self.assertTrue(all(not p.isEmpty() for p in t._char_paths))
+
+    def test_ink_breaks_at_pauses_and_avoids_lone_endings(self):
+        def split(text, limit):
+            tokens = [("nl" if ch == "\n" else "char", ch) for ch in text]
+            lines = studio.ink._lines(tokens, limit, True, None, 60, 60)
+            return ["".join(ch for _, ch in row) for row in lines]
+
+        self.assertEqual(split("咚咚咚…心跳加速！", 7), ["咚咚咚…", "心跳加速！"])
+        self.assertEqual(split("きらきらふわふわ", 7), ["きらきらふわ", "ふわ"])
+        self.assertEqual(split("心跳「ぎゅっ！」", 3), ["心跳", "「ぎゅっ！」"])
+        self.assertEqual(split("ぎゅっ！\n\nねー", 1), ["ぎゅっ！", "", "ねー"])
+        self.assertEqual(split("ドキドキ！", 4), ["ドキドキ！"])
+
+    def test_ink_panel_and_selected_gallery_are_lossless(self):
+        w, c, t = self.pink_text()
+        w.txt_content.setPlainText("ぎゅっ！\nぎゅっ！")
+        w.cb_accent.setCurrentIndex(2)
+        c.modify_accent(dx=42, dy=-19, percent=78)
+        t.set_style(scale_x=1.13, scale_y=.81)
+        t.set_glyph_edits(((1, .1, -.2, 126, 12), (6, .23, -.09, 77, -7)))
+        initial, center = c._state(), t._scene_center()
+        history = len(c._undo)
+        controls = w.ink_controls
+        controls.pen.setCurrentIndex(controls.pen.findData("fine"))
+        controls.flow.setCurrentIndex(controls.flow.findData("arc"))
+        controls.remix.click()
+        self.assertEqual((t.ink_kind, t.ink_flow, t.ink_seed), ("fine", "arc", 1))
+        self.assertEqual(len(c._undo), history+3)
+        self.assertLess((center-t._scene_center()).manhattanLength(), .001)
+        expected = {}
+
+        def trial(g):
+            self.assertEqual(g.ink_controls.options(), controls.options())
+            self.assertEqual(g.cards["pulse"].item.text, t.text[:4])
+            g.full.click()
+            g.ink_controls.remix.click()
+            g.h_button.click()
+            preview = g.cards["pulse"].item
+            self.assertEqual(preview.glyph_edits, t.glyph_edits)
+            self.assertEqual(preview.accent_edits, t.accent_edits)
+            self.assertEqual(preview.rotation(), t.rotation())
+            expected["ink"] = preview._text_path
+            expected["hearts"] = preview._accent_paths
+            g.cards["pulse"].click()
+            return g.result()
+
+        with patch.object(studio.MangaGallery, "exec", trial):
+            w._open_manga_gallery()
+        self.assertEqual(t.ink_seed, 2)
+        self.assertEqual(t._text_path, expected["ink"])
+        self.assertEqual(t._accent_paths, expected["hearts"])
+        for _ in range(4):
+            c.undo()
+        self.assertEqual(c._state(), initial)
+        for _ in range(4):
+            c.redo()
+        t = c.texts[0]
+        self.assertEqual(t._text_path, expected["ink"])
+        self.assertEqual(t._accent_paths, expected["hearts"])
+
+    def test_letter_drag_rotate_scale_cancel_nudge_and_reset(self):
+        w, c, t = self.pink_text()
+        w.txt_content.setPlainText("ドキドキ")
+        t.set_style(vertical=False, scale_x=1.23, scale_y=.86)
+        initial = c._state()
+        d = studio.glyphs.LetterDialog(w, t)
+        self.addCleanup(d.deleteLater)
+        d.setAttribute(Qt.WA_DontShowOnScreen, True)
+        d.show()
+        self.app.processEvents()
+        v = d.view
+
+        def drag(a, b, cancel=False):
+            QTest.mousePress(v, Qt.LeftButton, Qt.NoModifier, a.toPoint())
+            QTest.mouseMove(v, b.toPoint())
+            if cancel:
+                QTest.keyClick(v, Qt.Key_Escape)
+            QTest.mouseRelease(v, Qt.LeftButton, Qt.NoModifier, b.toPoint())
+            self.app.processEvents()
+
+        center = v.matrix().map(d.item._char_paths[1]).boundingRect().center()
+        drag(center, center+QPointF(11, -27))
+        self.assertEqual(v.index, 1)
+        self.assertLess((v.frame()[0].center()-center-QPointF(11, -27)).manhattanLength(), .1)
+        knob = v.frame()[1]
+        drag(knob, knob+QPointF(27, 0))
+        self.assertGreater(d.angle_spin.value(), 0)
+        grip = v.frame()[2]
+        drag(grip, grip+QPointF(12, 8))
+        self.assertGreater(d.scale_spin.value(), 100)
+        self.assertEqual(len(d.past), 3)
+        snapshot = d.item.glyph_edits
+        self.assertEqual(len(snapshot), 1)
+        center = v.frame()[0].center()
+        drag(center, center+QPointF(-9, 32), cancel=True)
+        self.assertTrue(d.isVisible())
+        self.assertEqual(d.item.glyph_edits, snapshot)
+        start = d.x_spin.value()
+        QTest.keyClick(v, Qt.Key_Right, Qt.ShiftModifier)
+        self.assertAlmostEqual(d.x_spin.value(), start+10)
+        d.b_undo.click()
+        self.assertEqual(d.item.glyph_edits, snapshot)
+        d.b_redo.click()
+        self.assertAlmostEqual(d.x_spin.value(), start+10)
+        d.selector.setCurrentIndex(3)
+        d.angle_spin.setValue(-16)
+        self.assertEqual(len(d.item.glyph_edits), 2)
+        d.reset_one.click()
+        self.assertEqual(len(d.item.glyph_edits), 1)
+        d.reset_all.click()
+        self.assertEqual(d.item.glyph_edits, ())
+        self.assertFalse(d.apply.isEnabled())
+        self.assertEqual(c._state(), initial)
+        d.reject()
+
+    def test_letter_apply_is_atomic_and_does_not_move_other_letters_or_hearts(self):
+        w, c, t = self.pink_text()
+        w.txt_content.setPlainText("去惹")
+        w.cb_accent.setCurrentIndex(2)
+        c.modify_accent(dx=22, dy=8, percent=68)
+        before, history = c._state(), len(c._undo)
+        paths = [t.mapToScene(p) for p in t._char_paths+t._accent_paths]
+        center = t._scene_center()
+
+        def edit(d):
+            d.scale_spin.setValue(145)
+            d.angle_spin.setValue(11)
+            d.y_spin.setValue(-51)
+            d.x_spin.setValue(12)
+            self.assertTrue(d.apply.isEnabled())
+            self.assertEqual(c._state(), before)
+            if accept:
+                d.apply.click()
+            else:
+                d.reject()
+            return d.result()
+
+        with patch.object(studio.glyphs.LetterDialog, "exec", edit):
+            accept = False
+            w.b_letters.click()
+            self.assertEqual((c._state(), len(c._undo)), (before, history))
+            accept = True
+            w.b_letters.click()
+        self.assertEqual(len(c._undo), history+1)
+        self.assertLess((center-t._scene_center()).manhattanLength(), .001)
+        after = [t.mapToScene(p) for p in t._char_paths+t._accent_paths]
+        self.assertNotEqual(after[0], paths[0])
+        self.assertEqual(after[1:], paths[1:])
+        self.assertTrue(t.content_bounds().contains(t._char_paths[0].boundingRect()))
+        manual = t.glyph_edits
+        c.undo()
+        self.assertEqual(c._state(), before)
+        c.redo()
+        self.assertEqual(c.texts[0].glyph_edits, manual)
+
+    def test_letter_edits_follow_typing_without_counting_spaces_or_hearts(self):
+        edits = ((0, .4, .5, 87, 6), (2, -.3, -.25, 104, -8))
+        t = studio.StrokeTextItem(text="キ ♡ ラ\nッ", hand=True, brush_ink=True, glyph_edits=edits)
+        t.set_text("キ♥️ ラッ")
+        self.assertEqual(t.glyph_edits, edits)
+        t.set_text("キ♥️ ララッ")
+        self.assertEqual([r[0] for r in t.glyph_edits], [0, 3])
+        t.set_text("ピララッ")
+        self.assertEqual([r[0] for r in t.glyph_edits], [0, 3])
+        t.set_text("ララッ")
+        self.assertEqual(t.glyph_edits, edits[1:])
+        t.set_text("♡")
+        self.assertEqual((t.glyph_edits, t._char_paths), ((), []))
+
+    def test_letter_edits_survive_inline_cancel_and_composition_in_either_editor(self):
+        w, c, t = self.pink_text()
+        edits = ((1, -.12, .15, 112, -21),)
+        t.set_glyph_edits(edits)
+        before, history = c._state(), len(c._undo)
+        w._open_inline_editor(t)
+        w.inline_edit.clear()
+        w.inline_edit.setPlainText("去")
+        QTest.keyClick(w.inline_edit, Qt.Key_Escape)
+        self.assertEqual((c._state(), len(c._undo)), (before, history))
+        w._open_inline_editor(t)
+        w.inline_edit.clear()
+        w.inline_edit.setPlainText("去")
+        w.inline_edit.setPlainText("去惹")
+        w._close_inline_editor()
+        self.assertEqual(t.glyph_edits, edits)
+        self.assertEqual(len(c._undo), history+1)
+        self.app.sendEvent(w.txt_content, QFocusEvent(QEvent.FocusIn))
+        w.txt_content.clear()
+        w.txt_content.setPlainText("咚")
+        w.txt_content.setPlainText("咚咚")
+        self.app.sendEvent(w.txt_content, QFocusEvent(QEvent.FocusOut))
+        self.assertEqual((t.text, t.glyph_edits), ("咚咚", edits))
+        self.assertIsNone(w._panel_before)
+
+    def test_ink_draft_validation_persistence_export_and_legacy(self):
+        c = self.canvas_for_mouse()
+        w = self.win
+        options = dict(ink_kind="fine", ink_flow="rush", ink_seed=11)
+        w._comic_preset("spark", phrase="きらきら", vertical=False, ink_options=options)
+        edits = ((1, -.01, .17, 95, -8), (3, .04, -.12, 114, 11))
+        t = c.selected_text()
+        t.set_glyph_edits(edits)
+        w.duplicate_object()
+        self.assertEqual(c.selected_text().glyph_edits, edits)
+        src, state, image = c.src_path, c._state(), c.render_full()
+        saved = self.root / "笔触.mosaic.json"
+        w._draft_path = saved
+        self.assertTrue(w.save_draft())
+        w.next_image()
+        ok, errors, folder = w.export_batch_paths([src])
+        self.assertEqual((ok, errors), (1, []))
+        for kind in ("无信息", "马赛克"):
+            exported = studio.QImage(str(folder / kind / src.name))
+            self.assertEqual(exported.convertToFormat(image.format()), image)
+        with patch.object(w, "_refresh_folders"), patch.object(studio.QMessageBox, "warning") as warn:
+            self.assertTrue(w._read_draft(saved), str(warn.call_args))
+            self.assertEqual(c._state(), state)
+            self.assertEqual(c.render_full(), image)
+            doc = json.loads(saved.read_text("utf-8"))
+            record = doc["pages"][0]["texts"][0]
+            invalid_edits = (None, [1], [[4, 0, 0, 80, 0]], [[0, 0, 0, 10, 0]],
+                             [[1, float("nan"), 0, 100, 0]], [edits[0], edits[0]])
+            invalid = [("ink_kind", "other"), ("ink_flow", "other"), ("ink_seed", True),
+                       ("ink_seed", -1), ("ink_seed", 65536)]
+            for key, value in invalid + [("glyph_edits", v) for v in invalid_edits]:
+                old, record[key] = record[key], value
+                saved.write_text(json.dumps(doc), "utf-8")
+                self.assertFalse(w._read_draft(saved), (key, value))
+                self.assertEqual(c._state(), state)
+                record[key] = old
+            for key in (*options, "glyph_edits"):
+                record.pop(key)
+            saved.write_text(json.dumps(doc), "utf-8")
+            self.assertTrue(w._read_draft(saved))
+            self.assertEqual((c.texts[0].ink_kind, c.texts[0].glyph_edits), ("classic", ()))
+            self.assertEqual(c.texts[1].glyph_edits, edits)
 
     def test_manga_cycle_preserves_text_anchor_rotation_and_adjusted_hearts(self):
         w, c, t = self.pink_text()

@@ -59,7 +59,7 @@ SMALL_KANA = "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮ
 TURN_VERTICAL = "ー―—─…‥〜～~「」『』（）()【】〔〕［］"
 
 
-def preset(key, size, vertical, palette="original"):
+def preset(key, size, vertical, palette="original", *, ink_kind="auto", ink_flow="auto", ink_seed=0):
     s = LOOKS[key]
     ink, rim, second = s.ink, s.rim, s.second
     heart = "#FFBCD7" if key == "pulse" else "#FF468F"
@@ -83,7 +83,8 @@ def preset(key, size, vertical, palette="original"):
                 fill_mode="grad" if second else "solid", bold=False,
                 stroke_color=rim, stroke_w=max(1, min(20, round(size * s.border))),
                 tilt=s.tilt, spacing=s.space, vertical=vertical,
-                hand=True, brush_ink=key != "aside", accents=s.hearts,
+                hand=True, brush_ink=(key != "aside" or ink_kind != "classic"), accents=s.hearts,
+                ink_kind=ink_kind, ink_flow=ink_flow, ink_seed=ink_seed,
                 heart_style="sketch", heart_color=heart)
 
 
@@ -113,7 +114,7 @@ def weight(item, normal):
     return max(0., normal + f * (target - normal))
 
 
-def shape(path, ch, index, count, item):
+def shape(path, ch, index, count, item, *, pen_layout=False):
     """作用于单字轮廓，保留现有换行、字重、输入内容和心形锚点。"""
     if path.isEmpty():
         return path
@@ -130,7 +131,7 @@ def shape(path, ch, index, count, item):
             sx = 1 + f * (.03, -.04, .05, -.01)[phase]
             y = f * (.01, .034, -.02, .025)[phase]
         elif key == "whisper":
-            along = min(index / max(count-1, 1), 1)
+            along = 0. if pen_layout else min(index / max(count-1, 1), 1)
             sx = 1 - f * (.09 + .22 * along)
             sy = 1 - f * (.02 + .23 * along)
             x, y = (.09*f*along, -.1*f*along) if vertical else (0, .10*f*along)
@@ -163,7 +164,7 @@ def shape(path, ch, index, count, item):
             slant = f * {"ink": -.22, "tone": -.067, "burst": -.15}[key]
         elif key == "aside":
             sx, sy = 1 - .1*f, 1 - .035*f
-    if ch in SMALL_KANA:
+    if not pen_layout and ch in SMALL_KANA:
         # 不同字体的小假名尺寸不一致，小字在竖排靠右上、横排靠下。
         limit = (.58 if ch in "ッっ" else .67) * size
         k = min(1., limit/max(b.width(), b.height()))
@@ -174,7 +175,7 @@ def shape(path, ch, index, count, item):
             y -= .105
         else:
             x -= .09
-    if vertical and ch in "、。．，":
+    if not pen_layout and vertical and ch in "、。．，":
         x += .21
         y -= .19
     tr = QTransform().translate(c.x() + x*size, c.y() + y*size)

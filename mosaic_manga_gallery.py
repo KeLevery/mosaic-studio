@@ -1,11 +1,14 @@
 """可用实际台词试排的日漫字效选择器。点选前不改画布或撤销记录。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLabel,
-                               QLineEdit, QMenu, QPushButton, QSizePolicy, QVBoxLayout)
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QTransform
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QGridLayout, QHBoxLayout,
+                               QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy,
+                               QVBoxLayout, QWidget)
 
+import mosaic_accents as hearts
+import mosaic_ink as ink
 import mosaic_manga as manga
 from mosaic_word_picker import choose_word
 from mosaic_words import WRITINGS
@@ -17,6 +20,62 @@ PHRASES = (
     ("声响气氛", ("キラッ", "シュッ", "ドン！", "バンッ", "ガタン", "ざわ…", "シーン…", "ゴゴゴ…")),
     ("中文拟声", ("怦怦", "扑通", "咚咚", "哗啦", "咔嚓", "噗嗤", "嘭！", "咻～")),
 )
+
+
+class InkControls(QWidget):
+    """试排和图层面板共用同一组笔型、排版和笔迹编号。"""
+    changed = Signal()
+
+    def __init__(self, compact=False):
+        super().__init__()
+        self.seed = 0
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4 if compact else 8)
+        self.pen = QComboBox()
+        self.flow = QComboBox()
+        for name, combo, choices in (("笔型", self.pen, ink.PENS), ("排版", self.flow, ink.FLOWS)):
+            combo.setAccessibleName(name)
+            for key, title in choices.items():
+                combo.addItem(title, key)
+            combo.setFixedHeight(27 if compact else 30)
+            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            combo.currentIndexChanged.connect(self._change)
+            row.addWidget(combo, 1)
+        self.pen.setToolTip("自动笔型会跟随字效。软笔圆润，细尖笔有明显提按，粗笔适合冲击音。旧版笔触保留原有字形。")
+        self.flow.setToolTip("根据墨迹安排字距，可沿弧线排列、逐渐收小或向前冲刺。每一行单独排版。")
+        self.remix = QPushButton("换笔迹")
+        self.remix.setAutoDefault(False)
+        self.remix.setFixedHeight(27 if compact else 30)
+        self.remix.setToolTip("换一组轻重、起收笔和错落变化。当前笔迹会随草稿保存。")
+        self.remix.clicked.connect(self._next)
+        row.addWidget(self.remix)
+        if compact:
+            self.setStyleSheet("QComboBox { padding: 2px 4px; } QPushButton { padding:2px 6px; }")
+
+    def load(self, kind, flow, seed):
+        for combo, value in ((self.pen, kind), (self.flow, flow)):
+            previous = combo.blockSignals(True)
+            combo.setCurrentIndex(max(0, combo.findData(value)))
+            combo.blockSignals(previous)
+        self.seed = seed
+        self._sync()
+
+    def options(self):
+        return dict(ink_kind=self.pen.currentData(), ink_flow=self.flow.currentData(), ink_seed=self.seed)
+
+    def _next(self):
+        self.seed = (self.seed+1) % (ink.MAX_SEED+1)
+        self._change()
+
+    def _sync(self):
+        enhanced = self.pen.currentData() != "classic"
+        self.flow.setEnabled(enhanced)
+        self.remix.setEnabled(enhanced)
+
+    def _change(self):
+        self._sync()
+        self.changed.emit()
 
 
 class PreviewCard(QPushButton):
@@ -32,7 +91,7 @@ class PreviewCard(QPushButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setAutoDefault(False)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.setMinimumSize(132, 115)
+        self.setMinimumSize(132, 104)
 
     def sizeHint(self):
         return QSize(180, 184)
@@ -53,11 +112,13 @@ class PreviewCard(QPushButton):
             if self.item is not None:
                 p.save()
                 area = frame.adjusted(10, 9, -10, -41)
-                b = self.item._rect
+                angle = self.item.rotation()
+                b = QTransform().rotate(angle).mapRect(self.item.content_bounds())
                 k = min(area.width()/max(b.width(), 1), area.height()/max(b.height(), 1))
                 p.translate(area.center())
                 p.scale(k, k)
                 p.translate(-b.center())
+                p.rotate(angle)
                 self.item.paint(p, None)
                 p.restore()
             p.setClipping(False)
@@ -89,6 +150,7 @@ class Gallery(QDialog):
         self.item_factory = item_factory
         self.favorites = favorites if favorites is not None else set()
         self.original = current.text if current is not None and current.text.strip() else ""
+        self.layer = current.to_dict() if self.original else None
         self.choice = None
         self.setStyleSheet("""
             QDialog#mangaGallery { background: #1C2028; }
@@ -172,6 +234,22 @@ class Gallery(QDialog):
             bar.addWidget(button)
         (self.v_button if current is None or current.vertical else self.h_button).setChecked(True)
         layout.addLayout(bar)
+        writing = QHBoxLayout()
+        self.ink_controls = InkControls()
+        if current and (current.brush_ink or current.manga_style):
+            self.ink_controls.load(current.ink_kind, current.ink_flow, current.ink_seed)
+        self.ink_controls.setMinimumWidth(316)
+        self.ink_controls.setMaximumWidth(410)
+        writing.addWidget(QLabel("手写"))
+        writing.addWidget(self.ink_controls, 1)
+        self.pen_note = QLabel()
+        self.pen_note.setObjectName("galleryNote")
+        writing.addWidget(self.pen_note)
+        writing.addStretch()
+        self.full = self._toggle("预览全文")
+        self.full.setToolTip("预览较长的台词及原有换行，最多显示 28 字。套用时始终保留全文。")
+        writing.addWidget(self.full)
+        layout.addLayout(writing)
         grid = QGridLayout()
         grid.setSpacing(9)
         self.cards = {}
@@ -187,12 +265,14 @@ class Gallery(QDialog):
         self.timer.timeout.connect(self.refresh)
         self.input.textChanged.connect(lambda: self.timer.start())
         self.examples.toggled.connect(self.refresh)
+        self.full.toggled.connect(self.refresh)
+        self.ink_controls.changed.connect(self.refresh)
         self.swatches.buttonClicked.connect(self.refresh)
         self.v_button.toggled.connect(self.refresh)
         self.light.toggled.connect(self._set_light)
         self.refresh()
         screen = self.screen().availableGeometry()
-        self.resize(min(836, screen.width()-48), min(704, screen.height()-72))
+        self.resize(min(850, screen.width()-48), min(740, screen.height()-72))
 
     @staticmethod
     def _toggle(text):
@@ -228,16 +308,31 @@ class Gallery(QDialog):
 
     def refresh(self):
         self.timer.stop()
-        phrase = "" if self.examples.isChecked() else self.input.text().strip()
-        preview = phrase if phrase in WRITINGS else phrase[:4].strip()
+        phrase = "" if self.examples.isChecked() else self.original or self.input.text().strip()
+        long_text = len(phrase) > 4 and phrase not in WRITINGS
+        self.full.setVisible(long_text)
+        limit = 28 if self.full.isChecked() else 4
+        preview = phrase[:limit].strip() if long_text else phrase
+        options = self.ink_controls.options()
+        self.pen_note.setText("原排版" if options["ink_kind"] == "classic"
+                              else f"笔迹 {self.ink_controls.seed+1:02d}")
         info = "点选套用，保留原文" if self.original else "点选款式，插入可编辑文字"
-        if len(phrase) > 4 and phrase not in WRITINGS:
-            info += "  ·  仅预览前 4 字"
+        if long_text and len(phrase) > limit:
+            info += f"  ·  仅预览前 {limit} 字"
         self.note.setText(info)
         for card in self.cards.values():
             style = card.style_info
-            card.item = self.item_factory(text=preview or style.sample, size=72,
-                                          **manga.preset(style.key, 72, self.vertical, self.palette_key))
+            # 完整试排沿用被选图层的旋转、拉伸、分行、逐字位置及三颗心。
+            # 截断的短预览和示例词没有相同的字序，不能套用原文的逐字记录。
+            if self.layer and preview == self.original:
+                preset = manga.preset(style.key, self.layer["size"], self.vertical, self.palette_key, **options)
+                if self.layer["accent_edits"] != hearts.DEFAULT:
+                    preset["accents"] = self.layer["accents"]
+                card.item = self.item_factory.from_dict({**self.layer, **preset})
+            else:
+                card.item = self.item_factory(text=preview or style.sample, size=72, chars=7, bubble_w=0,
+                                              **manga.preset(style.key, 72, self.vertical,
+                                                             self.palette_key, **options))
             card.update()
 
     def _choose(self, key):
