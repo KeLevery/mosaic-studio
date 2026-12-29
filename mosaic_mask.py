@@ -15,6 +15,17 @@ HANDLES = {
 }
 
 
+def _include_placed_masks(area, masks):
+    """平滑变换的采样舍入与裁剪起点有关。完整覆盖相交的黑幕及其连带区域。"""
+    while True:
+        original = area
+        for bounds in masks:
+            if bounds.intersects(area) and not area.contains(bounds):
+                area = area.united(bounds)
+        if area == original:
+            return area
+
+
 @dataclass(frozen=True)
 class MaskFrame:
     x: float
@@ -221,21 +232,36 @@ class BlackMaskEditor:
             return
         ml = self.layer
         s = self.selected
-        if "before" not in d:
+        first = "before" not in d
+        if first:
             d["before"] = self.canvas._state()
             d["stamp"] = ml.engine.black_stamp(s)
+            d["placed"] = [ml.engine.black_bounds(other) for other in ml.strokes[self.index+1:]
+                           if other.effect == "black" and other.placement]
             ml.engine.rebuild(ml.strokes[:self.index], local_only=True)
             d["background"] = ml.engine.layer.copy()
+        old_frame = MaskFrame.from_stroke(s)
         frame = d["frame"].dragged(d["handle"], d["start"], pos, bool(modifiers & Qt.ShiftModifier))
+        if not first and frame == old_frame:
+            return
         s.placement = astuple(frame)
-        # 同层后续可能有擦除笔迹，必须保持它们的叠加顺序。
-        suffix = ml.strokes[self.index + 1:]
-        previous = ml.engine.layer.rect() if suffix else d["previous"]
-        d["previous"] = ml.engine.draw_black_stamp(s, d["stamp"], d["background"], previous)
-        if suffix:
-            ml.engine.replay(suffix, local_only=True)
-        ml.item.update()
-        self.canvas.viewport().update()
+        previous = d["previous"]
+        if not first and d["placed"]:
+            area = previous.united(ml.engine.black_bounds(s, d["stamp"]))
+            previous = _include_placed_masks(area, d["placed"])
+        current = ml.engine.draw_black_stamp(s, d["stamp"], d["background"], previous)
+        d["previous"] = current
+        dirty = previous.united(current)
+        # 首帧重建过整层。后续只恢复原位置和新位置，未触及的擦除与羽化保持原样。
+        if self.index+1 < len(ml.strokes) and (first or not dirty.isEmpty()):
+            ml.engine.replay(ml.strokes[self.index+1:], local_only=True, clip=None if first else dirty)
+        if first:
+            ml.item.update()
+        elif not dirty.isEmpty():
+            ml.item.update(QRectF(dirty))
+        outline = old_frame.bounds().united(frame.bounds())
+        screen = self.canvas.mapFromScene(outline).boundingRect()
+        self.canvas.viewport().update(screen.adjusted(-42, -42, 42, 42))
 
     def finish(self, cancel=False):
         d, self.drag = self.drag, None
@@ -255,7 +281,7 @@ class BlackMaskEditor:
         if rebuild:
             ml.engine.rebuild(ml.strokes, local_only=True)
             ml.item.update()
-        self.canvas.sync_mosaic_sources(above_z=ml.item.zValue(), force=True)
+        self.canvas.sync_mosaic_sources(above_z=ml.item.zValue())
         self.canvas.mark_edited()
 
     def modify(self, *, angle=None, dx=0, dy=0, reset=False, remove=False, feather=None,

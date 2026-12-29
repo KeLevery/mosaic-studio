@@ -1,7 +1,7 @@
 """mosaic_engine.py — 基于 Qt 光栅引擎的打码渲染核心。
 
 思路与 Krita / GIMP 的「效果层 + 蒙版」一致：
-    1. 整张图预先算好一份效果图（全局网格马赛克 / 整图高斯模糊），按参数缓存；
+    1. 小范围操作只算笔迹附近的马赛克 / 高斯模糊，大面积操作复用整幅效果图；
     2. 每一笔只在蒙版上画「笔尖印章」（支持羽化），蒙版取 max 累积，不会越叠越硬；
     3. 打码层 = 下笔前的层  +  效果图 × 本笔蒙版，只重算脏矩形。
 这样马赛克块永远对齐整图网格、块内取的是完整块的平均色，羽化边缘平滑过渡，
@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 from PIL import Image, ImageDraw, ImageFilter
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt
@@ -18,6 +19,8 @@ from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QRadialGradien
 from mosaic_mask import MaskFrame
 
 PREMUL = QImage.Format_ARGB32_Premultiplied
+TILE = 256
+TILE_LIMIT = 16       # 256×256 的预乘 RGBA 图块，每层最多约 4 MiB
 
 
 # --------------------------------------------------------------------------- 效果图
@@ -84,9 +87,12 @@ class MosaicEngine:
         self.layer.fill(0)
         # 文字、框选和矩形黑幕都不需要整幅自由笔刷蒙版。
         self._mask = None
+        self._mask_rect = QRect()
         self._shared = shared_cache is not None
         self._fx_cache: dict[tuple, QImage] = shared_cache if shared_cache is not None else {}
-        self._before: QImage | None = None
+        self._read_region: Callable[[QRect], Image.Image] | None = None
+        self._tiles: dict[tuple, QImage] = {}
+        self._before: dict[tuple[int, int], QImage] | None = None
         self._live = True
         self._s = None
         self._fx: QImage | None = None
@@ -100,9 +106,14 @@ class MosaicEngine:
         self._full = QRect(0, 0, self.w, self.h)
 
     # ------------------------------------------------------------ 效果缓存
-    def set_source(self, source: Image.Image, shared_cache: dict[tuple, QImage] | None = None):
-        """更换打码采样源（例如下方文字层发生变化时）；若回到原图可继续复用共享缓存。"""
+    def set_source(self, source: Image.Image, shared_cache: dict[tuple, QImage] | None = None,
+                   *, read_region: Callable[[QRect], Image.Image] | None = None):
+        """有下层内容时只在需要取样的区域合成，绝不把合成后的效果写入原图缓存。"""
         self.base = source if source.mode == "RGBA" else source.convert("RGBA")
+        self._read_region = read_region
+        self._tiles.clear()
+        if read_region is not None:
+            shared_cache = None
         if shared_cache is not None:
             self._fx_cache = shared_cache
             self._shared = True
@@ -112,6 +123,16 @@ class MosaicEngine:
             self._shared = False
         else:
             self._fx_cache.clear()
+
+    def _source_region(self, x0, y0, x1, y1):
+        if self._read_region is not None:
+            return self._read_region(QRect(x0, y0, x1-x0, y1-y0))
+        if x0 == y0 == 0 and (x1, y1) == (self.w, self.h):
+            return self.base
+        return self.base.crop((x0, y0, x1, y1))
+
+    def use_regions(self):
+        return self._read_region is not None or self.w*self.h > 1024*1024
 
     def effect_image(self, effect: str, block: int, blur: float) -> QImage:
         if effect == "black":
@@ -127,7 +148,8 @@ class MosaicEngine:
                 q = QImage(self.w, self.h, PREMUL)
                 q.fill(QColor(0, 0, 0, 255))
             else:
-                pil = blur_full(self.base, blur) if effect == "blur" else pixelate_full(self.base, block)
+                source = self._source_region(0, 0, self.w, self.h)
+                pil = blur_full(source, blur) if effect == "blur" else pixelate_full(source, block)
                 q = pil_to_premul(pil)
             # 对高分辨率图片按字节限制缓存，至少保留当前效果。
             limit = min(6, max(1, (128 * 1024 * 1024) // max(1, q.sizeInBytes())))
@@ -159,15 +181,15 @@ class MosaicEngine:
         ).intersected(self._full)
 
     def _local_effect(self, s, rect: QRect) -> tuple[QImage, tuple[int, int]]:
-        """离屏批量导出专用：只对笔迹外接框做局部马赛克/模糊（像素与整图一致，速度提升数十倍）。"""
+        """效果边界按整图对齐。高斯模糊向四周扩出完整滤波半径，避免局部取样产生接缝。"""
+        if rect.isEmpty():
+            return QImage(), (0, 0)
         if s.effect == "black":
             return self.effect_image("black", s.block, s.blur), (0, 0)
         key = ("blur", round(float(s.blur), 1)) if s.effect == "blur" else ("pixel", int(s.block))
         cached = self._fx_cache.get(key)
         if cached is not None:
             return cached, (0, 0)
-        if rect.isEmpty():
-            return self.effect_image(s.effect, s.block, s.blur), (0, 0)
 
         if s.effect == "blur":
             pad = int(math.ceil(max(1.0, float(s.blur)) * 3.0)) + 2
@@ -177,7 +199,7 @@ class MosaicEngine:
             y1 = min(self.h, rect.bottom() + 1 + pad)
             if (x1 - x0) * (y1 - y0) >= self.w * self.h * 0.6:
                 return self.effect_image(s.effect, s.block, s.blur), (0, 0)
-            pil = blur_full(self.base.crop((x0, y0, x1, y1)), s.blur)
+            pil = blur_full(self._source_region(x0, y0, x1, y1), s.blur)
             return pil_to_premul(pil), (x0, y0)
 
         b = max(2, int(s.block))
@@ -188,31 +210,52 @@ class MosaicEngine:
         y1 = min(self.h, -(-(rect.bottom() + 1) // b) * b)
         if (x1 - x0) * (y1 - y0) >= self.w * self.h * 0.6:
             return self.effect_image(s.effect, s.block, s.blur), (0, 0)
-        pil = pixelate_full(self.base.crop((x0, y0, x1, y1)), b)
+        pil = pixelate_full(self._source_region(x0, y0, x1, y1), b)
         return pil_to_premul(pil), (x0, y0)
 
     # ------------------------------------------------------------ 笔画
     def begin(self, stroke, live: bool = True, local_only: bool = False):
-        if self._mask is None:
-            self._mask = QImage(self.w, self.h, QImage.Format_RGB32)
-            self._mask.fill(Qt.black)
         self._s = stroke
         if stroke.effect in ("erase", "black"):
             # 擦除不需要效果图；羽化黑幕直接填纯黑，也不需要效果图
             self._fx = None
             self._fx_off = (0, 0)
-        elif local_only:
+        elif live and self.use_regions():
+            # 落笔时还不知道整条轨迹，等实际触及图块时再生成效果。
+            self._fx = None
+        elif local_only or self.use_regions():
             self._fx, self._fx_off = self._local_effect(stroke, self._stroke_dirty_rect(stroke))
         else:
             self._fx = self.effect_image(stroke.effect, stroke.block, stroke.blur)
             self._fx_off = (0, 0)
-        self._before = self.layer.copy() if live else None
+        self._before = {} if live else None
         self._live = live
         self._pts = []
         self._carry = 0.0
         self._last_dab = None
         self._dab_img = self._make_dab(float(stroke.radius), self._hardness())
         self._stroke_rect = QRect()
+
+    def _ensure_mask(self, rect):
+        """小笔画按图块分配蒙版。增长时只迁移本笔已有墨迹，离屏回放可提前取外接框。"""
+        if self._mask is not None and self._mask_rect.contains(rect):
+            return
+        bounds = self._stroke_rect.united(rect)
+        if not self._live and self._stroke_rect.isEmpty():
+            bounds = bounds.united(self._stroke_dirty_rect(self._s))
+        x = bounds.left()//TILE*TILE
+        y = bounds.top()//TILE*TILE
+        w = (bounds.right()//TILE+1)*TILE - x
+        h = (bounds.bottom()//TILE+1)*TILE - y
+        area = QRect(x, y, w, h).intersected(self._full)
+        mask = QImage(area.size(), QImage.Format_RGB32)
+        mask.fill(Qt.black)
+        if not self._stroke_rect.isEmpty():
+            p = QPainter(mask)
+            p.drawImage(self._stroke_rect.topLeft() - area.topLeft(), self._mask,
+                        self._stroke_rect.translated(-self._mask_rect.topLeft()))
+            p.end()
+        self._mask, self._mask_rect = mask, area
 
     def _make_dab(self, r: float, hard: float) -> QImage | None:
         """像 Krita / GIMP 一样预先生成单个羽化笔尖印章，拖动时直接贴图，避免每帧重算径向渐变。"""
@@ -256,17 +299,20 @@ class MosaicEngine:
             seg = [a] + _quad(a, pts[-2], _mid(pts[-2], pts[-1]), self._step())
         return self._stamp(seg)
 
-    def finish(self) -> QRect:
+    def finish(self, clip=None) -> QRect:
         """收尾：把最后半段画到真正的终点，并释放临时数据。"""
         rect = QRect()
         if len(self._pts) >= 2:
             rect = self._stamp([_mid(self._pts[-2], self._pts[-1]), self._pts[-1]])
         if not self._live and not self._stroke_rect.isEmpty():
-            self._compose(self._stroke_rect)
-        if not self._stroke_rect.isEmpty():
+            self._compose(self._stroke_rect, clip)
+        if self._mask is not None and self._mask.sizeInBytes() > 4 * 1024 * 1024:
+            self._mask = None
+            self._mask_rect = QRect()
+        elif not self._stroke_rect.isEmpty():
             p = QPainter(self._mask)
             p.setCompositionMode(QPainter.CompositionMode_Source)
-            p.fillRect(self._stroke_rect, Qt.black)
+            p.fillRect(self._stroke_rect.translated(-self._mask_rect.topLeft()), Qt.black)
             p.end()
         self._before = None
         self._s = None
@@ -275,12 +321,12 @@ class MosaicEngine:
         self._dab_img = None
         return rect
 
-    def apply_rect(self, stroke, local_only: bool = False) -> QRect:
+    def apply_rect(self, stroke, local_only: bool = False, *, clip=None) -> QRect:
         """一次应用矩形框选打码/模糊/擦除（支持羽化），返回脏矩形。"""
         if len(stroke.points) < 2:
             return QRect()
         if stroke.effect == "black" and stroke.placement:
-            return self.draw_black_stamp(stroke, self.black_stamp(stroke))
+            return self.draw_black_stamp(stroke, self.black_stamp(stroke), clip=clip)
         (x0, y0), (x1, y1) = stroke.points[0], stroke.points[-1]
         if x0 > x1:
             x0, x1 = x1, x0
@@ -293,38 +339,46 @@ class MosaicEngine:
             return QRect()
 
         feather = max(0.0, min(100.0, float(getattr(stroke, "feather", 0.0))))
-        if feather > 0.0:
-            max_r = max(1.0, min(inner.width(), inner.height()) * 0.25)
-            fr = min(max_r, max(1.0, feather * 0.35))
-            pad = int(math.ceil(fr * 2.5))
-            dirty = inner.adjusted(-pad, -pad, pad, pad).intersected(self._full)
-            mask_pil = Image.new("L", (dirty.width(), dirty.height()), 0)
-            lx0 = inner.x() - dirty.x()
-            ly0 = inner.y() - dirty.y()
-            ImageDraw.Draw(mask_pil).rectangle(
-                (lx0, ly0, lx0 + inner.width() - 1, ly0 + inner.height() - 1), fill=255
-            )
-            mask_pil = mask_pil.filter(ImageFilter.GaussianBlur(fr))
-            raw = mask_pil.tobytes()
-            amask = QImage(raw, dirty.width(), dirty.height(), dirty.width(), QImage.Format_Alpha8)
-        else:
-            dirty = inner
-            raw = bytes([255]) * (dirty.width() * dirty.height())
-            amask = QImage(raw, dirty.width(), dirty.height(), dirty.width(), QImage.Format_Alpha8)
+        if feather == 0.0:
+            # 硬边矩形等同于全不透明蒙版，无需再分配 alpha 图和等尺寸的中间层。
+            target = inner.intersected(clip) if clip is not None else inner
+            if target.isEmpty():
+                return QRect()
+            if stroke.effect not in ("black", "erase"):
+                fx, (ox, oy) = self._rect_effect(stroke, target, local_only)
+            p = QPainter(self.layer)
+            try:
+                if stroke.effect in ("black", "erase"):
+                    p.setCompositionMode(QPainter.CompositionMode_Source)
+                    p.fillRect(target, Qt.black if stroke.effect == "black" else Qt.transparent)
+                else:
+                    p.drawImage(target.topLeft(), fx, target.translated(-ox, -oy))
+            finally:
+                p.end()
+            return inner
+
+        max_r = max(1.0, min(inner.width(), inner.height()) * 0.25)
+        fr = min(max_r, max(1.0, feather * 0.35))
+        pad = int(math.ceil(fr * 2.5))
+        dirty = inner.adjusted(-pad, -pad, pad, pad).intersected(self._full)
+        mask_pil = Image.new("L", (dirty.width(), dirty.height()), 0)
+        lx0 = inner.x() - dirty.x()
+        ly0 = inner.y() - dirty.y()
+        ImageDraw.Draw(mask_pil).rectangle(
+            (lx0, ly0, lx0 + inner.width() - 1, ly0 + inner.height() - 1), fill=255
+        )
+        mask_pil = mask_pil.filter(ImageFilter.GaussianBlur(fr))
+        raw = mask_pil.tobytes()
+        amask = QImage(raw, dirty.width(), dirty.height(), dirty.width(), QImage.Format_Alpha8)
 
         if stroke.effect == "erase":
-            lp = QPainter(self.layer)
-            lp.setCompositionMode(QPainter.CompositionMode_DestinationOut)
-            lp.drawImage(dirty.topLeft(), amask)
-            lp.end()
+            self._paint_patch(dirty, amask, QPainter.CompositionMode_DestinationOut, clip)
             return dirty
 
         if stroke.effect == "black":
             fx, ox, oy = None, 0, 0
-        elif local_only:
-            fx, (ox, oy) = self._local_effect(stroke, dirty)
         else:
-            fx, ox, oy = self.effect_image(stroke.effect, stroke.block, stroke.blur), 0, 0
+            fx, (ox, oy) = self._rect_effect(stroke, dirty, local_only)
         tmp = QImage(dirty.size(), PREMUL)
         if fx is None:
             # 羽化黑幕：纯黑 × 羽化蒙版
@@ -340,22 +394,30 @@ class MosaicEngine:
         tp.drawImage(0, 0, amask)
         tp.end()
 
-        lp = QPainter(self.layer)
-        lp.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        lp.drawImage(dirty.topLeft(), tmp)
-        lp.end()
+        self._paint_patch(dirty, tmp, QPainter.CompositionMode_SourceOver, clip)
         return dirty
 
-    def black_stamp(self, stroke):
-        """只栅格化原笔迹的局部区域。拖动期间重复使用同一张蒙版。"""
+    def _rect_effect(self, stroke, rect, local_only):
+        if local_only or self.use_regions():
+            return self._local_effect(stroke, rect)
+        return self.effect_image(stroke.effect, stroke.block, stroke.blur), (0, 0)
+
+    def _black_area(self, stroke):
         source = MaskFrame.original(stroke)
         if stroke.shape == "rect" and stroke.feather <= 0:
-            # 硬边矩形直接画矢量轮廓，放大几倍后仍能保持实黑和锐利边缘。
-            return source, source.bounds().toAlignedRect(), None
+            return source, source.bounds().toAlignedRect()
         margin = 3 + math.ceil(0.9 * stroke.feather) if stroke.shape == "rect" else 4
         rect = source.bounds().toAlignedRect().adjusted(-margin, -margin, margin, margin)
         # 笔迹可能延伸到画布很远以外，避免分配无界的临时图。
         rect = rect.intersected(self._full.adjusted(-margin, -margin, margin, margin))
+        return source, rect
+
+    def black_stamp(self, stroke):
+        """只栅格化原笔迹的局部区域。拖动期间重复使用同一张蒙版。"""
+        source, rect = self._black_area(stroke)
+        if stroke.shape == "rect" and stroke.feather <= 0:
+            # 硬边矩形直接画矢量轮廓，放大几倍后仍能保持实黑和锐利边缘。
+            return source, rect, None
         if rect.isEmpty():
             return source, rect, QImage()
         local = stroke.copy()
@@ -365,15 +427,26 @@ class MosaicEngine:
         scratch.replay([local])
         return source, rect, scratch.layer
 
-    def draw_black_stamp(self, stroke, stamp, before=None, previous=None) -> QRect:
-        source, rect, image = stamp
+    def _stamp_position(self, stroke, source, rect):
         frame = MaskFrame.from_stroke(stroke)
         transform = frame.transform()
         transform.scale(frame.width / source.width, frame.height / source.height)
         transform.translate(-source.x, -source.y)
         dirty = transform.mapRect(QRectF(rect)).toAlignedRect().adjusted(-2, -2, 2, 2)
-        dirty = dirty.intersected(self._full)
+        return transform, dirty.intersected(self._full)
+
+    def black_bounds(self, stroke, stamp=None):
+        source, rect = self._black_area(stroke) if stamp is None else stamp[:2]
+        return self._stamp_position(stroke, source, rect)[1]
+
+    def draw_black_stamp(self, stroke, stamp, before=None, previous=None, *, clip=None) -> QRect:
+        source, rect, image = stamp
+        transform, dirty = self._stamp_position(stroke, source, rect)
+        if clip is not None and not clip.intersects(dirty):
+            return QRect()
         painter = QPainter(self.layer)
+        if clip is not None and not clip.contains(dirty):
+            painter.setClipRect(clip)
         if before is not None:
             restore = dirty.united(previous)
             if not restore.isEmpty():
@@ -396,20 +469,24 @@ class MosaicEngine:
         self.layer.fill(0)
         self.replay(strokes, local_only)
 
-    def replay(self, strokes, local_only: bool = False):
+    def replay(self, strokes, local_only: bool = False, *, clip=None):
+        """拖动旧黑幕时，仅在被还原的区域内重放同层后续笔画，避免重复叠加羽化。"""
         for s in strokes:
             if not s.points:
                 continue
             if s.effect == "black" and s.placement:
-                self.draw_black_stamp(s, self.black_stamp(s))
+                if clip is None or clip.intersects(self.black_bounds(s)):
+                    self.draw_black_stamp(s, self.black_stamp(s), clip=clip)
+                continue
+            if clip is not None and not self._stroke_dirty_rect(s).intersects(clip):
                 continue
             if getattr(s, "shape", "free") == "rect":
-                self.apply_rect(s, local_only=local_only)
+                self.apply_rect(s, local_only=local_only, clip=clip)
                 continue
             self.begin(s, live=False, local_only=local_only)
             for pt in s.points:
                 self.add_point(pt)
-            self.finish()
+            self.finish(clip)
 
     def stroke_preview_rect(self) -> QRect:
         return QRect(self._stroke_rect)
@@ -435,7 +512,9 @@ class MosaicEngine:
         if rect.isEmpty():
             return QRect()
 
+        self._ensure_mask(rect)
         p = QPainter(self._mask)
+        p.translate(-self._mask_rect.left(), -self._mask_rect.top())
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setCompositionMode(QPainter.CompositionMode_Lighten)
         if hard >= 0.999:
@@ -482,20 +561,57 @@ class MosaicEngine:
             self._compose(rect)
         return rect
 
-    def _compose(self, rect: QRect):
+    def _parts(self, rect):
+        """返回相交图块和本次落笔需更新的区段，所有坐标都以原图为准。"""
+        for y in range(rect.top()//TILE*TILE, rect.bottom()+1, TILE):
+            for x in range(rect.left()//TILE*TILE, rect.right()+1, TILE):
+                tile = QRect(x, y, min(TILE, self.w-x), min(TILE, self.h-y))
+                yield tile, tile.intersected(rect)
+
+    def _effect_tile(self, tile):
+        s = self._s
+        key = (s.effect, s.blur if s.effect == "blur" else s.block, tile.x(), tile.y())
+        image = self._tiles.pop(key, None)
+        if image is None:
+            fx, (ox, oy) = self._local_effect(s, tile)
+            image = fx.copy(tile.translated(-ox, -oy))
+            if len(self._tiles) >= TILE_LIMIT:
+                self._tiles.pop(next(iter(self._tiles)))
+        self._tiles[key] = image
+        return image
+
+    def _paint_patch(self, rect, patch, mode, clip=None):
+        """一笔中只备份真正碰过的图块，重复经过时从落笔前的像素重新计算羽化。"""
+        restore = []
+        if self._before is not None:
+            for tile, part in self._parts(rect):
+                key = tile.x(), tile.y()
+                if key not in self._before:
+                    self._before[key] = self.layer.copy(tile)
+                else:
+                    restore.append((part.topLeft(), self._before[key], part.translated(-tile.topLeft())))
+        p = QPainter(self.layer)
+        try:
+            if clip is not None:
+                p.setClipRect(clip)
+            if restore:
+                p.setCompositionMode(QPainter.CompositionMode_Source)
+                for dest, source, area in restore:
+                    p.drawImage(dest, source, area)
+            p.setCompositionMode(mode)
+            p.drawImage(rect.topLeft(), patch)
+        finally:
+            p.end()
+
+    def _compose(self, rect: QRect, clip=None):
         """layer[rect] = before[rect]  over  (fx × mask)[rect]（或擦除模式下 DestinationOut）"""
-        gray = self._mask.copy(rect).convertToFormat(QImage.Format_Grayscale8)
+        local = rect.translated(-self._mask_rect.topLeft())
+        gray = self._mask.copy(local).convertToFormat(QImage.Format_Grayscale8)
         amask = QImage(gray.constBits(), gray.width(), gray.height(),
                        gray.bytesPerLine(), QImage.Format_Alpha8)
 
         if self._s.effect == "erase":
-            lp = QPainter(self.layer)
-            if self._before is not None:
-                lp.setCompositionMode(QPainter.CompositionMode_Source)
-                lp.drawImage(rect.topLeft(), self._before, rect)
-            lp.setCompositionMode(QPainter.CompositionMode_DestinationOut)
-            lp.drawImage(rect.topLeft(), amask)
-            lp.end()
+            self._paint_patch(rect, amask, QPainter.CompositionMode_DestinationOut, clip)
             return
 
         ox, oy = self._fx_off
@@ -505,18 +621,19 @@ class MosaicEngine:
         else:
             tmp.fill(0)
             tp = QPainter(tmp)
-            tp.setCompositionMode(QPainter.CompositionMode_Source)
-            tp.drawImage(0, 0, self._fx, rect.x() - ox, rect.y() - oy, rect.width(), rect.height())
-            tp.end()
+            try:
+                tp.setCompositionMode(QPainter.CompositionMode_Source)
+                if self._fx is not None:
+                    tp.drawImage(0, 0, self._fx, rect.x()-ox, rect.y()-oy, rect.width(), rect.height())
+                else:
+                    for tile, part in self._parts(rect):
+                        tp.drawImage(part.topLeft() - rect.topLeft(), self._effect_tile(tile),
+                                     part.translated(-tile.topLeft()))
+            finally:
+                tp.end()
         tp = QPainter(tmp)
         tp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
         tp.drawImage(0, 0, amask)
         tp.end()
 
-        lp = QPainter(self.layer)
-        if self._before is not None:
-            lp.setCompositionMode(QPainter.CompositionMode_Source)
-            lp.drawImage(rect.topLeft(), self._before, rect)
-        lp.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        lp.drawImage(rect.topLeft(), tmp)
-        lp.end()
+        self._paint_patch(rect, tmp, QPainter.CompositionMode_SourceOver, clip)

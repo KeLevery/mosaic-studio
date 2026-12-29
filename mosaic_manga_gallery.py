@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QTransform
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QTransform
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
@@ -86,6 +86,8 @@ class PreviewCard(QPushButton):
         self.active = active
         self.light = False
         self.item = None
+        self._preview_key = None
+        self._preview = None
         self.setAccessibleName(f"{style.name}，{style.tip}")
         self.setToolTip(style.tip)
         self.setCursor(Qt.PointingHandCursor)
@@ -95,6 +97,33 @@ class PreviewCard(QPushButton):
 
     def sizeHint(self):
         return QSize(180, 184)
+
+    def _render_preview(self, frame):
+        """每张卡片只保留当前尺寸的一个高清预览，悬停和焦点切换只需重绘边框。"""
+        ratio = self.devicePixelRatioF()
+        key = self.item, self.size(), self.light, ratio
+        if key == self._preview_key:
+            return self._preview
+        image = QImage(self.size()*ratio, QImage.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(ratio)
+        image.fill(QColor("#EDE9E6" if self.light else "#353C4A"))
+        p = QPainter(image)
+        try:
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            area = frame.adjusted(10, 9, -10, -41)
+            angle = self.item.rotation()
+            b = QTransform().rotate(angle).mapRect(self.item.content_bounds())
+            k = min(area.width()/max(b.width(), 1), area.height()/max(b.height(), 1))
+            p.translate(area.center())
+            p.scale(k, k)
+            p.translate(-b.center())
+            p.rotate(angle)
+            self.item.paint(p, None)
+        finally:
+            p.end()
+        self._preview_key, self._preview = key, image
+        return image
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -106,21 +135,12 @@ class PreviewCard(QPushButton):
             clip.addRoundedRect(frame, 9, 9)
             p.setClipPath(clip)
             hover = self.underMouse() or self.hasFocus()
-            p.fillRect(frame, QColor("#EDE9E6" if self.light else "#353C4A"))
+            if self.item is not None:
+                p.drawImage(0, 0, self._render_preview(frame))
+            else:
+                p.fillRect(frame, QColor("#EDE9E6" if self.light else "#353C4A"))
             foot = QRectF(0, self.height()-32, self.width(), 32)
             p.fillRect(foot, QColor("#343C4F" if hover else "#272D38"))
-            if self.item is not None:
-                p.save()
-                area = frame.adjusted(10, 9, -10, -41)
-                angle = self.item.rotation()
-                b = QTransform().rotate(angle).mapRect(self.item.content_bounds())
-                k = min(area.width()/max(b.width(), 1), area.height()/max(b.height(), 1))
-                p.translate(area.center())
-                p.scale(k, k)
-                p.translate(-b.center())
-                p.rotate(angle)
-                self.item.paint(p, None)
-                p.restore()
             p.setClipping(False)
             p.setPen(QColor("#FFB6D4" if self.active else "#F1F4FC"))
             font = self.font()
@@ -151,6 +171,7 @@ class Gallery(QDialog):
         self.favorites = favorites if favorites is not None else set()
         self.original = current.text if current is not None and current.text.strip() else ""
         self.layer = current.to_dict() if self.original else None
+        self._last_preview = None
         self.choice = None
         self.setStyleSheet("""
             QDialog#mangaGallery { background: #1C2028; }
@@ -320,6 +341,10 @@ class Gallery(QDialog):
         if long_text and len(phrase) > limit:
             info += f"  ·  仅预览前 {limit} 字"
         self.note.setText(info)
+        key = preview, self.vertical, self.palette_key, options
+        if key == self._last_preview:
+            return
+        self._last_preview = key
         for card in self.cards.values():
             style = card.style_info
             # 完整试排沿用被选图层的旋转、拉伸、分行、逐字位置及三颗心。

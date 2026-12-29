@@ -1697,6 +1697,240 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(c.texts[0].manga_style, "")
             self.assertEqual(c.texts[0].manga_palette, "original")
 
+    def test_preloaded_page_matches_source_and_respects_external_changes(self):
+        w, files = self.win, self.files
+        self.assertEqual(w._preload[0], files[1])
+        self.assertIsNotNone(w._preload[1].result(timeout=5))
+        with patch.object(studio, "_open_image_oriented", wraps=studio._open_image_oriented) as read:
+            w.next_image()
+            read.assert_not_called()
+            self.assertEqual(w.canvas.base_img.getpixel((0, 0)), (200, 1, 100, 255))
+            self.assertEqual(w._preload[0], files[2])
+            w._preload[1].result(timeout=5)
+            Image.new("RGBA", (132, 93), (12, 15, 64, 79)).save(files[2])
+            w.next_image()
+            read.assert_called_once_with(files[2])
+        self.assertEqual(w.canvas.base_img.size, (132, 93))
+        self.assertTrue(w.canvas.src_has_alpha)
+        self.assertIsNone(w._preload)
+        w.prev_image()
+        self.assertEqual(w._preload[0], files[0])
+
+    def test_preload_respects_filter_budget_orientation_and_group(self):
+        w = self.win
+        w._preload[1].result(timeout=5)
+        w.search.setText("2.png")
+        self.assertEqual(w._preload[0], self.files[2])
+        w._preload[1].result(timeout=5)
+        photo = self.root / "EXIF.jpg"
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new("RGB", (65, 43), (20, 40, 100)).save(photo, exif=exif)
+        with patch.object(studio, "PRELOAD_BYTES", 64):
+            self.assertIsNone(studio._preload_image(photo))
+        self.assertTrue(w.load_files([self.files[0], photo]))
+        self.assertEqual(w._preload[0], photo)
+        stamp, ready = w._preload[1].result(timeout=5)
+        self.assertEqual(stamp, studio.drafts.stamp(photo))
+        self.assertEqual(ready.base.size, (43, 65))
+        w.next_image()
+        self.assertEqual(w.canvas.img_item.img, ready.raster)
+        self.assertEqual(w.canvas.base_img.size, (43, 65))
+        self.assertFalse(w.canvas.src_has_alpha)
+        self.assertTrue(w.load_files([self.files[1]]))
+        self.assertIsNone(w._preload)
+
+    def test_slow_and_failed_preloads_never_replace_another_page(self):
+        from concurrent.futures import Future
+        w = self.win
+        w._drop_preload()
+        slow = Future()
+        slow.set_running_or_notify_cancel()
+        w._preload = self.files[1], slow
+        w.search.setText("2.png")
+        self.assertIs(w._preload[1], slow)
+        self.assertEqual(w._preload_target, self.files[2])
+        self.assertIsNone(w._take_preload(self.files[1]))
+        slow.set_exception(OSError("文件正在写入"))
+        w._pump_thumbs()
+        self.assertEqual(w._preload[0], self.files[2])
+        w._preload[1].result(timeout=5)
+        w.next_image()
+        self.assertEqual(w.canvas.src_path, self.files[2])
+        self.assertEqual(w.canvas.base_img.getpixel((0, 0)), (200, 2, 100, 255))
+
+    def test_old_engine_lifetime_and_single_layer_restore(self):
+        import weakref
+        w, c = self.win, self.win.canvas
+        self.assertIs(c.layer_item.owner, c.active_mosaic)
+        gone = weakref.ref(c.engine)
+        w.next_image()
+        self.assertIsNone(gone())
+        w._comic_preset("pink")
+        gone = weakref.ref(c.engine)
+        c.undo()
+        self.assertIsNone(gone())
+        c.redo()
+        w.prev_image()
+        with patch.object(studio, "MosaicLayer", wraps=studio.MosaicLayer) as create:
+            w.next_image()
+        self.assertEqual(create.call_count, 1)
+        self.assertEqual(len(c.texts), 1)
+
+    def test_gallery_caches_only_the_current_render(self):
+        g = studio.MangaGallery(self.win, studio.StrokeTextItem)
+        self.addCleanup(g.deleteLater)
+        g._use_word("ドキドキ")
+        card = g.cards["pulse"]
+        card.resize(169, 155)
+        first = card.grab().toImage()
+        item = card.item
+        cache = card._preview
+        with patch.object(item, "paint", wraps=item.paint) as paint:
+            g.refresh()
+            self.assertIs(card.item, item)
+            self.assertEqual(first, card.grab().toImage())
+            self.assertIs(cache, card._preview)
+            paint.assert_not_called()
+            g.light.click()
+            self.assertNotEqual(first, card.grab().toImage())
+            card.resize(170, 156)
+            card.grab()
+            self.assertEqual(paint.call_count, 2)
+        g.ink_controls.remix.click()
+        card.grab()
+        self.assertIsNot(item, card.item)
+        self.assertIs(card._preview_key[0], card.item)
+
+    def test_later_transformed_masks_stay_exact_during_drag(self):
+        c = self.canvas_for_mouse()
+        c.set_tool("mask")
+        c.strokes.extend([
+            studio.core.Stroke("black", [(56, 81), (206, 191)], shape="rect", feather=28),
+            studio.core.Stroke("black", [(181, 141), (469, 310)], shape="rect", feather=54,
+                               placement=(347.5, 225.6, 310, 151, 29)),
+            studio.core.Stroke("black", [(345, 196), (589, 435)], shape="rect", feather=38,
+                               placement=(490, 296, 199, 187, -18)),
+            studio.core.Stroke("pixel", [(190, 93), (279, 362)], shape="rect", feather=39),
+            studio.core.Stroke("erase", [(169, 84), (356, 209), (18, 319)], radius=17, feather=45),
+            studio.core.Stroke("blur", [(230, 319), (403, 403)], shape="rect", feather=24),
+        ])
+        c.engine.rebuild(c.strokes)
+        before = c.engine.layer.copy()
+        editor = c.mask_editor
+        editor.select(c.active_mosaic, 0)
+        self.assertTrue(editor.press(QPointF(125, 129), Qt.NoModifier))
+        reference = studio.MosaicEngine(c.base_img)
+        for x, y in ((56, 95), (112, 166), (440, 231), (634, 395), (730, 640),
+                     (708, 598), (77, 60), (32, 396), (-221, 315), (252, 205)):
+            editor.move(QPointF(x, y), Qt.NoModifier)
+            reference.rebuild(c.strokes)
+            self.assertEqual(c.engine.layer, reference.layer, (x, y))
+        editor.finish(cancel=True)
+        self.assertEqual(c.engine.layer, before)
+
+    def test_source_change_skips_black_and_recomputes_only_sampled_pixels(self):
+        w, c, t = self.pink_text()
+        upper = c.add_mosaic_layer()
+        with patch.object(c, "_draw_layers", wraps=c._draw_layers) as draw:
+            t.set_style(text="去惹")
+            c.notify_text_changed(t)
+            black = studio.core.Stroke("black", [(95, 68), (200, 111)], shape="rect", feather=80)
+            upper.strokes.append(black)
+            upper.engine.apply_rect(black)
+            with patch.object(upper.engine, "rebuild", wraps=upper.engine.rebuild) as replay:
+                t.moveBy(-13, 20)
+                c.notify_text_changed(t)
+                replay.assert_not_called()
+            draw.assert_not_called()
+
+        def equivalent():
+            below = c._visible_layers(above=upper.item.zValue())
+            base = studio.qimage_to_pil(c._composite(below)) if below else c.base_img
+            ref = studio.MosaicEngine(base)
+            with patch.object(ref, "use_regions", return_value=False):
+                ref.rebuild(upper.strokes)
+            self.assertEqual(upper.engine.layer, ref.layer)
+
+        for effect in ("pixel", "blur"):
+            s = studio.core.Stroke(effect, [(199, 194), (402, 361)], shape="rect",
+                                   block=21, feather=33, blur=9)
+            upper.strokes.append(s)
+            upper.engine.apply_rect(s)
+            equivalent()
+        t.set_style(text="きゅん", **studio.manga.preset("tone", 70, True))
+        c.notify_text_changed(t)
+        equivalent()
+        c.set_layer_visible(t, False)
+        equivalent()
+        c.set_layer_visible(t, True)
+        equivalent()
+        t.moveBy(-820, -160)
+        with patch.object(t, "paint", wraps=t.paint) as paint:
+            c.notify_text_changed(t)
+            paint.assert_not_called()
+        equivalent()
+        c.apply_layer_order([t, upper.item, c.mosaic_layers[0].item])
+        self.assertTrue(upper._uses_base)
+        equivalent()
+
+    def test_preview_warmup_skips_large_full_frame_but_keeps_small_cache(self):
+        c = self.win.canvas
+        c.set_tool("brush")
+        c.effect = "blur"
+        c.warm_effect()
+        self.assertTrue(c.engine._fx_cache)
+        c.set_image(Image.new("RGBA", (1366, 900)), self.files[0], offscreen=True)
+        with patch.object(c.engine, "effect_image", side_effect=AssertionError("不应预热大图")):
+            c.warm_effect()
+        self.assertFalse(c.engine._fx_cache)
+
+    def test_dual_export_respects_stack_and_reuses_text_only_when_it_is_below(self):
+        w, c, text = self.pink_text()
+        lower = c.active_mosaic
+        upper = c.add_mosaic_layer()
+        upper.strokes.append(studio.core.Stroke("black", [(257, 162), (492, 281)], shape="rect", feather=23))
+        upper.engine.rebuild(upper.strokes)
+        expected, plain = c.render_full(), c.render_full(False)
+        with patch.object(text, "paint", wraps=text.paint) as paint:
+            full, clean = c.export_pair()
+            self.assertEqual(paint.call_count, 1)
+        self.assertEqual((full, clean), (expected, plain))
+        self.assertNotEqual(full, clean)
+        lower.strokes.append(studio.core.Stroke("black", [(118, 315), (399, 481)], shape="rect"))
+        c.sync_mosaic_sources(force=True)
+        self.assertEqual(c.export_pair(), (c.render_full(), c.render_full(False)))
+        self.assertEqual(c.export_pair(True), (c.render_full(), None))
+        self.assertIs(c.selected_text(), text)
+        c.set_layer_visible(upper.item, False)
+        self.assertEqual(c.export_pair(), (c.render_full(), c.render_full(False)))
+        c.set_layer_visible(text, False)
+        self.assertEqual(c.export_pair(), (c.render_full(), None))
+
+    def test_unedited_metadata_removed_once_and_oriented_fallback_is_clean(self):
+        png = self.root / "元数据.png"
+        info = PngImagePlugin.PngInfo()
+        for name in ("prompt", "workflow", "parameters", "XML:com.adobe.xmp"):
+            info.add_text(name, "offline-test")
+        Image.new("RGBA", (32, 41), (44, 133, 100, 70)).save(png, pnginfo=info)
+        with patch.object(studio.clean_comfyui, "clean_png", wraps=studio.clean_comfyui.clean_png) as clean:
+            pair = self.win._encode_and_write_job(png, self.root / "results", None, None, True)
+            self.assertEqual(clean.call_count, 1)
+        for path in pair:
+            with Image.open(path) as img:
+                self.assertFalse(img.text)
+                self.assertEqual(img.getpixel((17, 13)), (44, 133, 100, 70))
+        exif = Image.Exif()
+        exif[274], exif[270] = 6, "offline-test"
+        for ext in (".jpg", ".png"):
+            path = self.root / ("方向"+ext)
+            Image.new("RGB", (32, 45), "blue").save(path, exif=exif)
+            for output in self.win._encode_and_write_job(path, self.root / ext[1:], None, None, False):
+                with Image.open(output) as result:
+                    self.assertEqual(result.size, (45, 32))
+                    self.assertFalse(result.getexif())
+                    self.assertNotIn(b"offline-test", output.read_bytes())
+
     def test_switch_drops_old_layer_rows_before_clearing_scene(self):
         w = self.win
         c = self.canvas_for_mouse()

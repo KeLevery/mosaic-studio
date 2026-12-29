@@ -27,8 +27,10 @@ import re
 import shutil
 import sys
 import tempfile
+import weakref
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
@@ -80,7 +82,7 @@ APP_DIR = (
 RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
 
 APP_NAME = "打码工坊"
-WINDOW_TITLE = f"{APP_NAME} · 日漫手写版"
+WINDOW_TITLE = f"{APP_NAME} · 日漫手写优化版"
 LEFT_PANEL_W = 236     # 左侧文件栏固定宽度
 RIGHT_PANEL_W = 316    # 右侧属性面板固定宽度
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -192,6 +194,35 @@ def _open_image_oriented(path: Path) -> Image.Image:
     """打开图片并按 EXIF 方向标记自动转正（与缩略图方向保持一致）。"""
     with Image.open(path) as img:
         return ImageOps.exif_transpose(img)
+
+
+@dataclass(frozen=True)
+class PreparedImage:
+    """后台只生成只读底图。创建画布图元和恢复编辑仍在主线程进行。"""
+    base: Image.Image
+    raster: QImage
+    has_alpha: bool
+
+    @classmethod
+    def prepare(cls, img):
+        rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+        return cls(rgba, pil_to_premul(rgba), _image_has_transparency(img))
+
+
+PRELOAD_BYTES = 96 * 1024 * 1024
+
+
+def _preload_image(path: Path):
+    """仅预读一页。RGBA 原图和 Qt 底图共占每像素 8 字节，超大图按需打开。"""
+    before = drafts.stamp(path)
+    with Image.open(path) as img:
+        if img.width * img.height * 8 > PRELOAD_BYTES:
+            return None
+        oriented = ImageOps.exif_transpose(img)
+    ready = PreparedImage.prepare(oriented)
+    if before == drafts.stamp(path):
+        return before, ready
+    return None
 
 
 def _read_thumbnail(path: Path) -> QImage:
@@ -388,15 +419,20 @@ class RasterItem(QGraphicsItem):
     """直接持有 QImage 的位图图层（原图 / 打码层），只重绘露出的区域。
     放大到 100% 以上用最近邻显示（像素清晰，马赛克块边缘锐利，和 PS 一样），缩小时用平滑插值。"""
 
-    def __init__(self, img: QImage, name: str = ""):
+    def __init__(self, img: QImage, name: str = "", owner=None):
         super().__init__()
         self.img = img
         self.name = name
-        self.owner = None
+        # 图层拥有图元。反向关联使用弱引用，切图或撤销时立即释放旧图层和整幅位图。
+        self._owner = weakref.ref(owner) if owner is not None else None
         self._rect = QRectF(0, 0, img.width(), img.height())
         # 没有这个标志 exposedRect 永远是整张图，每次局部刷新都会重画全图
         self.setFlag(QGraphicsItem.ItemUsesExtendedStyleOption, True)
         self.setAcceptedMouseButtons(Qt.NoButton)
+
+    @property
+    def owner(self):
+        return self._owner() if self._owner is not None else None
 
     def boundingRect(self):
         return self._rect
@@ -423,8 +459,7 @@ class MosaicLayer:
         self.name = name
         self.strokes: list[core.Stroke] = []
         self.engine = MosaicEngine(base_img, shared_cache=shared_cache)
-        self.item = RasterItem(self.engine.layer, name)
-        self.item.owner = self
+        self.item = RasterItem(self.engine.layer, name, self)
         self.item.setZValue(z)
         self.item.setVisible(visible)
         self._uses_base = True
@@ -1888,6 +1923,7 @@ class Canvas(QGraphicsView):
         self.rect_preview: QGraphicsRectItem | None = None
 
         self._base_fx_cache: dict = {}
+        self._sample_cache = {}
         self._active: core.Stroke | None = None
         self._rect_start: QPointF | None = None
         self._peeking = False
@@ -2049,13 +2085,14 @@ class Canvas(QGraphicsView):
 
     # ---------------------------------------------------------------- 载入
 
-    def set_image(self, img: Image.Image, path: Path, offscreen: bool = False):
+    def set_image(self, img: Image.Image | PreparedImage, path: Path, offscreen: bool = False, *, saved=None):
+        ready = img if isinstance(img, PreparedImage) else PreparedImage.prepare(img)
         self.finish_accent()
         self.mask_editor.clear()
         # 图层行的 UserRole 持有 QGraphicsItem 指针，必须在 scene.clear() 销毁图元前释放。
         self.layers_resetting.emit()
-        self.src_has_alpha = _image_has_transparency(img)
-        self.base_img = img if img.mode == "RGBA" else img.convert("RGBA")
+        self.src_has_alpha = ready.has_alpha
+        self.base_img = ready.base
         self.src_path = path
         self.mosaic_layers.clear()
         self.active_mosaic = None
@@ -2064,6 +2101,7 @@ class Canvas(QGraphicsView):
         self._undo.clear()
         self._redo.clear()
         self._base_fx_cache = {}
+        self._sample_cache.clear()
         self._active = None
         self._rect_start = None
         self._peeking = False
@@ -2083,29 +2121,36 @@ class Canvas(QGraphicsView):
             self._make_cursor()
 
         w, h = self.base_img.size
-        self.img_item = RasterItem(pil_to_premul(self.base_img), "原图")
+        self.img_item = RasterItem(ready.raster, "原图")
         self.img_item.setZValue(0)
         sc.addItem(self.img_item)
 
-        ml = MosaicLayer("打码层 1", self.base_img, z=10.0, visible=True,
-                         shared_cache=self._base_fx_cache)
-        self._mosaic_seq = 2
-        self.mosaic_layers.append(ml)
-        self.active_mosaic = ml
-        sc.addItem(ml.item)
-
         sc.setSceneRect(-PAD, -PAD, w + 2 * PAD, h + 2 * PAD)
+        if saved:
+            # 直接恢复已有图层，避免先分配一整张空白图再立即丢弃。
+            self.restore_edit_state(saved, offscreen=offscreen)
+            self._dirty = False
+        else:
+            ml = MosaicLayer("打码层 1", self.base_img, z=10.0, visible=True,
+                             shared_cache=self._base_fx_cache)
+            self._mosaic_seq = 2
+            self.mosaic_layers.append(ml)
+            self.active_mosaic = ml
+            sc.addItem(ml.item)
         if not offscreen:
             self._fit_timer.start(0)
             # 预热当前参数的效果图，第一笔不卡
             self._effect_timer.start(30)
-            self.layers_changed.emit()
+            if not saved:
+                self.layers_changed.emit()
 
     def warm_effect(self):
         if self.active_mosaic is not None and self.effect != "black" and self.tool in ("brush", "rect"):
             if self.active_mosaic._src_dirty:
                 self._refresh_single_mosaic_source(self.active_mosaic)
-            self.active_mosaic.engine.effect_image(self.effect, self.block, self.blur_r)
+            engine = self.active_mosaic.engine
+            if not engine.use_regions():
+                engine.effect_image(self.effect, self.block, self.blur_r)
 
     def fit(self):
         if self.base_img is None:
@@ -2144,14 +2189,6 @@ class Canvas(QGraphicsView):
 
     # ---------------------------------------------------------------- 打码渲染
 
-    def _compute_below_source(self, target: MosaicLayer) -> tuple[Image.Image, bool]:
-        """合成位于 target 下方的所有可见图层（原图 + 下方文字层/打码层），让上层马赛克真正打码下方文字。"""
-        tz = target.item.zValue()
-        below = self._visible_layers(above=tz)
-        if not below:
-            return self.base_img, True
-        return qimage_to_pil(self._composite(below)), False
-
     def _visible_layers(self, above=math.inf, include_mosaic=True):
         return [it for it in reversed(self.layer_stack())
                 if it.isVisible() and it.zValue() < above and
@@ -2159,38 +2196,71 @@ class Canvas(QGraphicsView):
 
     def _composite(self, layers):
         """离屏只绘制可见内容，避免修改画布的选区、手柄和光标。"""
-        comp = QImage(self.img_item.img)
+        return self._draw_layers(self.img_item.img, layers)
+
+    @staticmethod
+    def _draw_layers(base, layers):
+        """采样和最终输出共用原画布坐标，避免平移裁剪引起抗锯齿、渐变和网点的舍入差异。"""
+        comp = QImage(base)
         if not layers:
             return comp
         p = QPainter(comp)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         opt = QStyleOptionGraphicsItem()
-        for it in layers:
-            if isinstance(it, RasterItem):
-                p.drawImage(0, 0, it.img)
-            elif isinstance(it, StrokeTextItem):
-                p.save()
-                p.setTransform(it.sceneTransform(), True)
-                it._no_handles = True
-                try:
-                    it.paint(p, opt, None)
-                finally:
-                    it._no_handles = False
-                p.restore()
-        p.end()
+        try:
+            for it in layers:
+                if isinstance(it, RasterItem):
+                    p.drawImage(0, 0, it.img)
+                elif isinstance(it, StrokeTextItem):
+                    p.save()
+                    p.setTransform(it.sceneTransform(), True)
+                    it._no_handles = True
+                    try:
+                        it.paint(p, opt, None)
+                    finally:
+                        it._no_handles = False
+                        p.restore()
+        finally:
+            p.end()
         return comp
+
+    def _region_reader(self, below):
+        # 每张画布只保留一幅取样底图。新读取器分配独立标记，下层变化后不可命中旧结果。
+        base, cache, version = self.img_item.img, self._sample_cache, object()
+
+        def read(area):
+            bounds = QRectF(area)
+            layers = tuple(it for it in below
+                           if isinstance(it, RasterItem) or it.sceneBoundingRect().intersects(bounds))
+            source = base
+            if layers:
+                key = version, layers
+                if key not in cache:
+                    cache.clear()
+                    cache[key] = Canvas._draw_layers(base, layers)
+                source = cache[key]
+            # 只转换、滤波采样区，远离笔迹的文字无需栅格化。
+            return qimage_to_pil(source if area == source.rect() else source.copy(area))
+
+        return read
 
     def _refresh_single_mosaic_source(self, ml: MosaicLayer, force: bool = False, local_only: bool = False):
         if self.base_img is None or self.img_item is None:
             return
-        src, uses_base = self._compute_below_source(ml)
+        below = self._visible_layers(above=ml.item.zValue())
+        uses_base = not below
         if uses_base and ml._uses_base and not force and not ml._src_dirty:
             return
-        ml.engine.set_source(src, shared_cache=self._base_fx_cache if uses_base else None)
+        if below:
+            ml.engine.set_source(self.base_img, read_region=self._region_reader(below))
+        else:
+            ml.engine.set_source(self.base_img, shared_cache=self._base_fx_cache)
+        # 改动下层时，黑幕、擦除和空层只需更新下次取样的来源，已有像素保持不变。
+        redraw = force or ml._src_dirty or any(s.effect in ("pixel", "blur") for s in ml.strokes)
         ml._uses_base = uses_base
         ml._src_dirty = False
-        if ml.strokes:
+        if redraw and ml.strokes:
             ml.engine.rebuild(ml.strokes, local_only=local_only)
             ml.item.update()
 
@@ -2198,6 +2268,7 @@ class Canvas(QGraphicsView):
         """按从底到顶顺序刷新受影响的打码层（只刷新位于变动层之上的打码层）。"""
         if self.base_img is None:
             return
+        self._sample_cache.clear()
         for ml in sorted(self.mosaic_layers, key=lambda m: m.item.zValue()):
             if above_z is None or ml.item.zValue() > above_z or ml._src_dirty:
                 self._refresh_single_mosaic_source(ml, force=force, local_only=local_only)
@@ -2209,7 +2280,7 @@ class Canvas(QGraphicsView):
         self.mark_edited()
         z = item.zValue()
         if any(ml.item.zValue() > z for ml in self.mosaic_layers):
-            self.sync_mosaic_sources(above_z=z, force=True)
+            self.sync_mosaic_sources(above_z=z)
 
     def _rebuild_layer(self):
         if self.active_mosaic is None:
@@ -2588,7 +2659,7 @@ class Canvas(QGraphicsView):
                             self.mask_editor.select(ml, len(ml.strokes) - 1)
                             self.message.emit("拖动黑幕移动，方点缩放，圆点旋转。按 V 可重新选中。")
                         if any(m.item.zValue() > ml.item.zValue() for m in self.mosaic_layers):
-                            self.sync_mosaic_sources(above_z=ml.item.zValue(), force=True)
+                            self.sync_mosaic_sources(above_z=ml.item.zValue())
                         self.mark_edited()
             e.accept()
             return
@@ -2617,7 +2688,7 @@ class Canvas(QGraphicsView):
         self._active = None
         self._clear_live()
         if ml is not None and any(m.item.zValue() > ml.item.zValue() for m in self.mosaic_layers):
-            self.sync_mosaic_sources(above_z=ml.item.zValue(), force=True)
+            self.sync_mosaic_sources(above_z=ml.item.zValue())
         self.mark_edited()
 
     def mouseDoubleClickEvent(self, e):
@@ -2864,7 +2935,7 @@ class Canvas(QGraphicsView):
         n = len(top_to_bottom)
         for i, it in enumerate(top_to_bottom):
             it.setZValue(10 + (n - i))
-        self.sync_mosaic_sources(force=True)
+        self.sync_mosaic_sources()
         self.mark_edited()
         self.layers_changed.emit()
 
@@ -2889,7 +2960,7 @@ class Canvas(QGraphicsView):
         item.setVisible(visible)
         if not visible and isinstance(item, StrokeTextItem):
             item.setSelected(False)
-        self.sync_mosaic_sources(above_z=item.zValue(), force=True)
+        self.sync_mosaic_sources(above_z=item.zValue())
         self.mark_edited()
 
     def delete_layer(self, item):
@@ -2901,7 +2972,7 @@ class Canvas(QGraphicsView):
             z = item.zValue()
             self.scene().removeItem(item)
             self.texts.remove(item)
-            self.sync_mosaic_sources(above_z=z, force=True)
+            self.sync_mosaic_sources(above_z=z)
             self.text_selected.emit(None)
             self.mark_edited()
             self.layers_changed.emit()
@@ -2916,7 +2987,7 @@ class Canvas(QGraphicsView):
                 self.mosaic_layers.remove(ml)
                 if self.active_mosaic is ml:
                     self.active_mosaic = max(self.mosaic_layers, key=lambda m: m.item.zValue())
-                self.sync_mosaic_sources(above_z=z, force=True)
+                self.sync_mosaic_sources(above_z=z)
                 self.mark_edited()
                 self.layers_changed.emit()
                 self.message.emit(f"已删除 {ml.name}")
@@ -2945,7 +3016,7 @@ class Canvas(QGraphicsView):
             for item in items:
                 self.scene().removeItem(item)
                 self.texts.remove(item)
-            self.sync_mosaic_sources(above_z=min(t.zValue() for t in items), force=True)
+            self.sync_mosaic_sources(above_z=min(t.zValue() for t in items))
             self.text_selected.emit(None)
             self.mark_edited()
 
@@ -2958,14 +3029,26 @@ class Canvas(QGraphicsView):
         return self._composite(self._visible_layers(include_mosaic=include_mosaic))
 
     def export_pair(self, masked_only=False):
-        full = self.render_full()
-        if full is None or full.isNull():
-            raise RuntimeError("无法合成图片，请检查可用内存")
+        if self.base_img is None:
+            raise RuntimeError("没有可导出的图片")
+        self._end_peek()
+        layers = self._visible_layers()
+        clean = None
         if masked_only or not self.has_visible_texts():
-            return full, None
-        if not any(ml.item.isVisible() and ml.strokes for ml in self.mosaic_layers):
-            return full, full
-        return full, self.render_full(False)
+            full = self._composite(layers)
+        else:
+            texts = [it for it in layers if isinstance(it, StrokeTextItem)]
+            clean = self._composite(texts)
+            if len(texts) == len(layers):
+                full = clean
+            elif layers[:len(texts)] == texts:
+                # 全部打码层在上方时，两份导出共用一次文字绘制。混排时按原层序重新合成。
+                full = self._draw_layers(clean, layers[len(texts):])
+            else:
+                full = self._composite(layers)
+        if full.isNull() or (clean is not None and clean.isNull()):
+            raise RuntimeError("无法合成图片，请检查可用内存")
+        return full, clean
 
     def render_png_bytes(self, include_mosaic: bool = True) -> bytes | None:
         img = self.render_full(include_mosaic=include_mosaic)
@@ -3249,6 +3332,9 @@ class MainWindow(QMainWindow):
         self._last_paint_tool = "brush"
         self._focus_view = False
         self._thumb_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mosaic_thumb")
+        self._preload: tuple[Path, Future] | None = None
+        self._preload_target = None
+        self._step_direction = 1
         self._thumb_pending: dict[Future, tuple[int, int]] = {}
         self._thumb_gen = 0
         self._folder_request = None
@@ -3375,7 +3461,7 @@ class MainWindow(QMainWindow):
         self.canvas.scene().removeItem(item)
         if item in self.canvas.texts:
             self.canvas.texts.remove(item)
-        self.canvas.sync_mosaic_sources(above_z=z, force=True)
+        self.canvas.sync_mosaic_sources(above_z=z)
         self.canvas.text_selected.emit(None)
         self._refresh_layers()
 
@@ -5779,6 +5865,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, "这组文件中没有可读取的图片。")
             return False
         self._flush_bg_exports()
+        self._drop_preload()
+        self._step_direction = 1
         self.files = files
         self._file_rows = {path: i for i, path in enumerate(files)}
         self.index = -1
@@ -5827,6 +5915,46 @@ class MainWindow(QMainWindow):
             self._thumb_timer.start()
         return True
 
+    def _drop_preload(self):
+        self._preload_target = None
+        if self._preload:
+            self._preload[1].cancel()
+            self._preload = None
+
+    def _schedule_preload(self):
+        row = self._next_row(self._step_direction) if self.index >= 0 else None
+        self._preload_target = self.files[row] if row is not None else None
+        if self._pump_preload():
+            self._thumb_timer.start()
+
+    def _pump_preload(self):
+        """快速跳图时不堆积解码任务。旧任务已经开始时只记住最后一个目标。"""
+        if self._preload:
+            path, future = self._preload
+            if path == self._preload_target:
+                return False
+            if not future.done() and not future.cancel():
+                return True
+            self._preload = None
+        if self._preload_target:
+            path = self._preload_target
+            self._preload = (path, self._thumb_pool.submit(_preload_image, path))
+        return False
+
+    def _take_preload(self, path):
+        if not self._preload or self._preload[0] != path or not self._preload[1].done():
+            return None
+        _, future = self._preload
+        self._preload = None
+        self._preload_target = None
+        # 后台失败、图片被替换或超出预算时，沿用普通打开流程和错误提示。
+        if future.cancelled() or future.exception():
+            return None
+        result = future.result()
+        if result and drafts.stamp(path) == result[0]:
+            return result[1]
+        return None
+
     def _pump_thumbs(self):
         """限制在途请求，切文件夹后忽略旧任务的结果。"""
         if self._folder_request and self._folder_request[0].done():
@@ -5842,11 +5970,12 @@ class MainWindow(QMainWindow):
                 icon = QIcon(QPixmap.fromImage(img))
                 self.file_list.item(row).setIcon(icon)
                 self.thumbnail_ready.emit(row, icon)
+        preload_waiting = self._pump_preload()
         while self._thumb_queue and len(self._thumb_pending) < 6:
             row, path = self._thumb_queue.popleft()
             fut = self._thumb_pool.submit(_read_thumbnail, path)
             self._thumb_pending[fut] = (self._thumb_gen, row)
-        if not self._thumb_queue and not self._thumb_pending and not self._folder_request:
+        if not self._thumb_queue and not self._thumb_pending and not self._folder_request and not preload_waiting:
             self._thumb_timer.stop()
 
     @staticmethod
@@ -5933,6 +6062,7 @@ class MainWindow(QMainWindow):
     def _filter_files(self, *_):
         for row in range(len(self.files)):
             self._filter_row(row)
+        self._schedule_preload()
         self._update_counts()
         if self.index in self._visible_rows:
             self.file_list.scrollToItem(self.file_list.item(self.index))
@@ -5965,7 +6095,7 @@ class MainWindow(QMainWindow):
                 return
         if img is None:
             try:
-                img = _open_image_oriented(path)
+                img = self._take_preload(path) or _open_image_oriented(path)
             except Exception as e:
                 self.file_list.blockSignals(True)
                 self.file_list.setCurrentRow(self.index)
@@ -5973,17 +6103,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, APP_NAME, f"打不开这张图片：\n{path}\n\n{e}")
                 return
         if self.index >= 0 and self.index != i:
+            self._step_direction = 1 if i > self.index else -1
             self._save_current_edit()
         self.index = i
         try:
             self._source_stamps[path] = drafts.stamp(path)
         except OSError:
             pass
-        self.canvas.set_image(img, path)
         saved = self._edits.get(path) or self._empty_history.get(path)
-        if saved:
-            self.canvas.restore_edit_state(saved)
-            self.canvas._dirty = False
+        self.canvas.set_image(img, path, saved=saved)
 
         self.file_list.blockSignals(True)
         self.file_list.setCurrentRow(i)
@@ -5991,7 +6119,8 @@ class MainWindow(QMainWindow):
         self._refresh_file_badge(i)
         self.file_list.scrollToItem(self.file_list.item(i))
 
-        w, h = img.size
+        self._schedule_preload()
+        w, h = self.canvas.base_img.size
         self.lbl_file.setText(f"{path.name if len(path.name) <= 42 else path.name[:24] + '…' + path.name[-15:]}   ·   {w} × {h}")
         self.lbl_file.setToolTip(str(path))
         self.lbl_info.setText("")
@@ -6008,11 +6137,17 @@ class MainWindow(QMainWindow):
     def next_image(self):
         self._step_image(1)
 
-    def _step_image(self, direction):
+    def _next_row(self, direction):
         for row in range(self.index + direction, len(self.files) if direction > 0 else -1, direction):
             if row in self._visible_rows:
-                self._load_index(row)
-                return
+                return row
+        return None
+
+    def _step_image(self, direction):
+        row = self._next_row(direction)
+        if row is not None:
+            self._load_index(row)
+            return
         self._status("已到当前列表末尾" if direction > 0 else "已到当前列表开头")
 
     def _sync_zoom_label(self):
@@ -6073,8 +6208,8 @@ class MainWindow(QMainWindow):
         d.mkdir(parents=True, exist_ok=True)
         os.startfile(str(d))
 
-    @staticmethod
-    def _clean_original_bytes(src: Path) -> tuple[bytes, str]:
+    @classmethod
+    def _clean_original_bytes(cls, src: Path) -> tuple[bytes, str]:
         """清除原图中的 ComfyUI / EXIF / XMP 元数据；PNG 无 EXIF 时直接纯字节清洗（不走 PIL 解码）。"""
         suf = src.suffix.lower()
         if suf == ".png":
@@ -6095,10 +6230,10 @@ class MainWindow(QMainWindow):
         buf = io.BytesIO()
         if suf in (".jpg", ".jpeg"):
             img.convert("RGB").save(buf, format="JPEG", quality=95)
-            return buf.getvalue(), suf
+            return cls._strip_metadata(buf.getvalue(), suf), suf
         has_alpha = _image_has_transparency(img)
         img.convert("RGBA" if has_alpha else "RGB").save(buf, format="PNG", compress_level=1)
-        return buf.getvalue(), ".png"
+        return cls._strip_metadata(buf.getvalue(), ".png"), ".png"
 
     @staticmethod
     def _strip_metadata(data: bytes, ext: str) -> bytes:
@@ -6137,7 +6272,6 @@ class MainWindow(QMainWindow):
             clean_ext = ".png"
         else:
             clean_bytes, clean_ext = cls._clean_original_bytes(src)
-            clean_bytes = cls._strip_metadata(clean_bytes, clean_ext)
         clean_path = None if masked_only else clean_dir / f"{stem}{clean_ext}"
         if clean_path:
             clean_dir.mkdir(parents=True, exist_ok=True)
@@ -6339,8 +6473,7 @@ class MainWindow(QMainWindow):
                         if path == self.canvas.src_path:
                             canvas = self.canvas
                         else:
-                            off.set_image(_open_image_oriented(path), path, offscreen=True)
-                            off.restore_edit_state(saved, offscreen=True)
+                            off.set_image(_open_image_oriented(path), path, offscreen=True, saved=saved)
                             canvas = off
                         mosaic_qimg, clean_qimg = canvas.export_pair(self.masked_only)
                         has_alpha = canvas.src_has_alpha
@@ -6590,6 +6723,7 @@ class MainWindow(QMainWindow):
             return
         self._flush_bg_exports()
         self._export_pool.shutdown(wait=False)
+        self._drop_preload()
         self._cancel_folder_request()
         self._thumb_pool.shutdown(wait=False, cancel_futures=True)
         self._thumb_timer.stop()
