@@ -1411,15 +1411,16 @@ class StudioTests(unittest.TestCase):
     def test_sound_catalog_and_cross_language_lookup(self):
         from mosaic_manga_gallery import PHRASES
         from mosaic_words import BY_JA, GROUPS, SOUNDS, WRITINGS, find_sounds, fold
-        self.assertGreaterEqual(len(GROUPS), 16)
+        self.assertGreaterEqual(len(GROUPS), 22)
         self.assertEqual(len(BY_JA), len(SOUNDS))
         self.assertEqual(len(WRITINGS), len(SOUNDS) * 2)
-        self.assertGreaterEqual(len(WRITINGS), 256)
+        self.assertGreaterEqual(len(WRITINGS), 352)
         self.assertEqual(len({''.join(c for c in fold(w) if c.isalnum()) for w in WRITINGS}),
                          len(WRITINGS))
         self.assertTrue(all(w in WRITINGS for _, quick in PHRASES for w in quick))
         for s in SOUNDS:
-            for word in (s.ja, s.zh, s.romaji.upper()):
+            for word in (s.ja, s.zh, s.romaji.upper(), ''.join(c for c in s.zh if c.isalnum()),
+                         ''.join(c for c in s.ja if c.isalnum())):
                 self.assertEqual(find_sounds(word)[0], s)
         for group in GROUPS:
             self.assertEqual(find_sounds(group), find_sounds(group=group))
@@ -1433,6 +1434,34 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(find_sounds("雨声", group="心动脸红"), [])
         self.assertEqual(find_sounds("雨声", favorites={"しとしと"}), [BY_JA["しとしと"]])
         self.assertEqual(find_sounds(favorites=set()), [])
+
+    def test_intimate_sounds_and_phrases(self):
+        from mosaic_words import find_sounds
+        sounds = find_sounds(group="亲密喘息")
+        phrases = find_sounds(group="亲密短句")
+        self.assertTrue({"哦齁齁齁", "啊啊啊啊", "咕~"} <= {s.zh for s in sounds})
+        self.assertTrue({"不行了", "要去了"} <= {s.zh for s in phrases})
+        extra = find_sounds("淫靡")
+        self.assertCountEqual(find_sounds("亲密"), sounds + phrases + extra)
+        self.assertCountEqual(find_sounds("性爱"), sounds + phrases + extra)
+        self.assertEqual(find_sounds("呻吟 哦吼")[0].zh, "哦齁齁齁")
+        self.assertEqual(find_sounds("亲密 短句 快了", favorites={"いっちゃう"})[0].zh, "要去了")
+        for query in ("咕~", "咕～", "咕〜"):
+            self.assertEqual([s.zh for s in find_sounds(query)], ["咕~"])
+
+    def test_rhythm_search_keeps_pauses_and_disambiguates_scenes(self):
+        from mosaic_words import find_sounds
+        groups = ("贴身拍击", "床架摇响", "湿黏摩擦", "缠绵低语")
+        self.assertCountEqual(find_sounds("淫靡"), [s for g in groups for s in find_sounds(group=g)])
+        self.assertEqual(find_sounds("肉体碰撞 吱呀声")[0].zh, "吱呀、吱呀")
+        self.assertEqual(find_sounds("肉体碰撞 加快")[0].zh, "啪啪啪！")
+        self.assertEqual(find_sounds("床架 咯吱咯吱")[0].group, "床架摇响")
+        self.assertEqual(find_sounds("吱呀")[0].scene, "推门吱响")
+        self.assertEqual(find_sounds("咯吱咯吱")[0].scene, "搔痒怕痒")
+        self.assertEqual(find_sounds("湿黏 水花")[0].zh, "啪唧啪唧")
+        self.assertEqual(find_sounds("别停", group="缠绵低语")[0].zh, "别停…")
+        self.assertEqual(find_sounds("ぎしあっ", favorites={"ギシッ、あっ"}), [])
+        self.assertEqual(find_sounds("ぎしっあっ", favorites={"ギシッ、あっ"})[0].zh, "吱呀…啊…")
 
     def test_sound_picker_mouse_favorites_filter_and_settings(self):
         from mosaic_word_picker import WordPicker
@@ -1487,6 +1516,10 @@ class StudioTests(unittest.TestCase):
         for query, keys, expected in (
                 ("どきどき", (Qt.Key_Return,), "ドキドキ"),
                 ("咔嚓", (Qt.Key_Enter,), "咔嚓"),
+                ("咕〜", (Qt.Key_Return,), "咕~"),
+                ("吱呀吱呀", (Qt.Key_Return,), "吱呀、吱呀"),
+                ("啪啪", (Qt.Key_Down, Qt.Key_Return), "啪、啪"),
+                ("ぺちっぱん", (Qt.Key_Return,), "ぺちっ、パン"),
                 ("雨声", (Qt.Key_Down, Qt.Key_Right, Qt.Key_Return), "淅淅沥沥"),
                 ("心跳", (Qt.Key_Escape,), None)):
             p = WordPicker(self.win, set())
@@ -1607,7 +1640,9 @@ class StudioTests(unittest.TestCase):
         self.assertNotEqual(original, t._text_path)
         t.set_style(ink_seed=0)
         self.assertEqual(original, t._text_path)
-        for word in ("ぎゅっ", "はぁはぁ", "ドカーン", "きらきら", "淅淅沥沥", "哦？", "去惹"):
+        for word in ("ぎゅっ", "はぁはぁ", "ドカーン", "きらきら", "淅淅沥沥", "哦？", "去惹",
+                     "哦齁齁齁", "啊啊啊啊", "咕~", "不行了", "要去了",
+                     "吱呀、吱呀", "ギシッ、あっ", "啪嗒、啪！", "滋溜滋溜", "别停…"):
             for vertical in (False, True):
                 for key in studio.manga.LOOKS:
                     t.set_style(text=word, **studio.manga.preset(key, 78, vertical))
@@ -1643,6 +1678,7 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(split("心跳「ぎゅっ！」", 3), ["心跳", "「ぎゅっ！」"])
         self.assertEqual(split("ぎゅっ！\n\nねー", 1), ["ぎゅっ！", "", "ねー"])
         self.assertEqual(split("ドキドキ！", 4), ["ドキドキ！"])
+        self.assertEqual(split("咕~咕~", 1), ["咕~", "咕~"])
 
     def test_ink_panel_and_selected_gallery_are_lossless(self):
         w, c, t = self.pink_text()

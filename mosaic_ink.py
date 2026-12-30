@@ -199,8 +199,8 @@ def _glyph(item, font, ch, index, t, count, kind, flow):
 
 
 _OPEN = "「『（【《〈〔［“‘(["
-_CLOSE = "ー〜～…‥、。，．！？；：!?.,;:」』）】》〉〕］”’)]"
-_PAUSE = "〜～…‥、。，．！？；：!?,;:」』”"
+_CLOSE = "ー〜～~…‥、。，．！？；：!?.,;:」』）】》〉〕］”’)]"
+_PAUSE = "〜～~…‥、。，．！？；：!?,;:」』”"
 
 
 def _wrap(line, widths, limit):

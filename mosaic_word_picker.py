@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout, QHeaderV
                                QLineEdit, QListWidget, QPushButton, QTableWidget,
                                QTableWidgetItem, QVBoxLayout)
 
-from mosaic_words import GROUPS, WRITINGS, find_sounds, fold
+from mosaic_words import GROUPS, WRITINGS, find_sounds, fold, plain_word
 
 
 class WordPicker(QDialog):
@@ -52,7 +52,7 @@ class WordPicker(QDialog):
         self.search.setMinimumHeight(34)
         self.search.setClearButtonEnabled(True)
         self.search.setAccessibleName("搜索场景、中文或日文")
-        self.search.setToolTip("支持中文场景、平假名、片假名和罗马字。用空格组合关键词。")
+        self.search.setToolTip("支持中文场景、平假名、片假名和罗马字。可省略标点，用空格组合关键词。")
         top.addWidget(self.search, 1)
         layout.addLayout(top)
 
@@ -167,7 +167,8 @@ class WordPicker(QDialog):
         self.table.setUpdatesEnabled(True)
 
     def _first_column(self):
-        return 2 if fold(self.search.text()) == fold(self.rows[0].zh) else 1
+        zh = self.rows[0].zh
+        return 2 if fold(self.search.text()) in (fold(zh), plain_word(zh)) else 1
 
     def _favorite_count(self):
         self.groups.item(1).setText(f"我的收藏  {len(self.favorites)}")
